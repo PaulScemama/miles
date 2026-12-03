@@ -1,6 +1,8 @@
 import re
 from dataclasses import dataclass
+from typing import Any
 
+import spmd_types as spmd
 import torch
 from torch import nn
 from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, OffloadPolicy, fully_shard
@@ -26,6 +28,13 @@ from miles.backends.torchtitan_utils.models.inkling2.layers import (
     block_attn_res,
 )
 from miles.backends.torchtitan_utils.models.inkling2.state_dict_adapter import Inkling2StateDictAdapter
+from miles.backends.torchtitan_utils.models.inkling2.vision import (
+    IMAGE_INPUT_KEYS,
+    Inkling2ImageEncoder,
+    has_visual_weights,
+    image_token_mask,
+    write_image_features,
+)
 
 _LOOP_MODULES = ("attn", "k", "v", "mlp")
 _ROW_NORM_PARAM = re.compile(
@@ -186,6 +195,7 @@ class Inkling2Block(Module):
 
 class Inkling2Model(Decoder):
     state_dict_adapter_cls = Inkling2StateDictAdapter
+    IMAGE_INPUT_KEYS = IMAGE_INPUT_KEYS
 
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
@@ -199,6 +209,7 @@ class Inkling2Model(Decoder):
         final_logit_softcapping: float
         log_scaling_n_floor: int
         log_scaling_alpha: float
+        image_token_id: int | None = None
         activation_checkpoint: bool = True
 
         @property
@@ -223,8 +234,30 @@ class Inkling2Model(Decoder):
         self.final_logit_softcapping = config.final_logit_softcapping
         self.log_scaling_n_floor = config.log_scaling_n_floor
         self.log_scaling_alpha = config.log_scaling_alpha
+        self.image_token_id = config.image_token_id
         self.activation_checkpoint = config.activation_checkpoint
         self._row_norm_targets: dict[str, torch.Tensor] = {}
+
+    def attach_vision_tower(self, hf_checkpoint: str, *, device: torch.device, dtype: torch.dtype) -> None:
+        """Load the frozen tower if the checkpoint has ``model.visual.*`` weights. Stored in ``__dict__``
+        so FSDP2, the optimizer, the state-dict adapter, ``project_row_norms``, and checkpoints never see it."""
+        if self.image_token_id is None or not has_visual_weights(hf_checkpoint):
+            return
+        self.__dict__["_image_encoder"] = Inkling2ImageEncoder(hf_checkpoint, device=device, dtype=dtype)
+
+    def _apply(self, fn, recurse=True):
+        out = super()._apply(fn, recurse=recurse)
+        if recurse and (encoder := self.__dict__.get("_image_encoder")) is not None:
+            encoder.apply_tensors(fn)
+        return out
+
+    def preprocess_inputs(self, input_dict: dict[str, Any], **kwargs: Any):
+        """Decoder's preprocessing without the image tensors, which carry no SPMD layout."""
+        images = {key: input_dict[key] for key in IMAGE_INPUT_KEYS if key in input_dict}
+        decoder_input = {key: value for key, value in input_dict.items() if key not in IMAGE_INPUT_KEYS}
+        inputs, labels, model_kwargs, loss_kwargs = super().preprocess_inputs(decoder_input, **kwargs)
+        model_kwargs.update(images)
+        return inputs, labels, model_kwargs, loss_kwargs
 
     def _parallelize(self, parallelism_context: ParallelismContext) -> None:
         for module in self.modules():
@@ -311,10 +344,17 @@ class Inkling2Model(Decoder):
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
+        vision_patches_bthwc: torch.Tensor | None = None,
+        vision_grid_thw: torch.Tensor | None = None,
+        vision_original_thw: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # vision_original_thw is emitted by SGLang's Inkling2ImageProcessor alongside vision_grid_thw; unused here.
+        del vision_original_thw
         assert positions is not None and positions.ndim == 1, "Inkling2 trains on one packed sequence"
         docs = PackedDocs.build(positions, n_floor=self.log_scaling_n_floor, alpha=self.log_scaling_alpha)
-        partial = self.embed_norm(self.tok_embeddings(tokens))
+        partial = self._embed_tokens(
+            tokens, vision_patches_bthwc=vision_patches_bthwc, vision_grid_thw=vision_grid_thw
+        )
         blocks: list[torch.Tensor] = []
         layers = list(self.layers.values())
         for layer in layers[: self.core.start]:
@@ -336,3 +376,32 @@ class Inkling2Model(Decoder):
         logits = self.lm_head(hidden)[..., : self.unpadded_vocab_size]
         cap = self.final_logit_softcapping
         return cap * torch.tanh(logits / cap) if cap else logits
+
+    def _embed_tokens(
+        self,
+        tokens: torch.Tensor,
+        *,
+        vision_patches_bthwc: torch.Tensor | None = None,
+        vision_grid_thw: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if (vision_patches_bthwc is None) != (vision_grid_thw is None):
+            raise ValueError("Inkling2 vision requires both vision_patches_bthwc and vision_grid_thw")
+        if vision_patches_bthwc is None:
+            return self.embed_norm(self.tok_embeddings(tokens))
+        if self.image_token_id is None:
+            raise RuntimeError("the batch carries images but Inkling2Model has no image_token_id (text-only config)")
+        encoder = self.__dict__.get("_image_encoder")
+        if encoder is None:
+            raise RuntimeError(
+                "the batch carries images but no vision tower is attached: the checkpoint has no "
+                "model.visual.* weights, or attach_vision_tower was not called"
+            )
+        # Mask image sentinels (incl. SGLang's -101) to 0 before embedding lookup; their rows are
+        # overwritten below without embed_norm (matching SGLang and Inkling2GPTModel), with zero grad.
+        is_image = image_token_mask(tokens, image_token_id=self.image_token_id)
+        safe_tokens = tokens.masked_fill(is_image.reshape_as(tokens), 0)
+        partial = self.embed_norm(self.tok_embeddings(safe_tokens))
+        # Run the compiled vision encoder outside SPMD's TorchFunctionMode (images carry no SPMD layout).
+        with spmd.no_typecheck():
+            features = encoder.encode(vision_patches_bthwc, vision_grid_thw)
+        return write_image_features(partial, tokens, image_token_id=self.image_token_id, features=features)

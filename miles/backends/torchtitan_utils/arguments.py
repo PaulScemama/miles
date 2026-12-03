@@ -150,9 +150,12 @@ def _validate_lora_args(args) -> None:
 
 def _validate_platform_args(args) -> None:
     platform = current_platform
-    if args.multimodal_keys is not None and not platform.trains_multimodal_encoders:
+    if (args.multimodal_keys is not None or args.multimodal_token_space_processing) and not (
+        platform.trains_multimodal_encoders
+    ):
+        flag = "--multimodal-keys" if args.multimodal_keys is not None else "--multimodal-token-space-processing"
         raise ValueError(
-            f"--multimodal-keys: multimodal training is not supported on {platform.device_type} yet; the trainer "
+            f"{flag}: multimodal training is not supported on {platform.device_type} yet; the trainer "
             "builds the language model alone there"
         )
     if args.log_probs_backend == "fused" and not platform.triton_kernels:

@@ -1,3 +1,4 @@
+import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -6,7 +7,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.pipelining.schedules import PipelineScheduleSingle
-from torchtitan.config import Configurable
+from torchtitan.config import TORCH_DTYPE_MAP, Configurable
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import ParallelismContext
 from torchtitan.models.base import BaseModel
@@ -18,6 +19,15 @@ from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 
 _FLEX_BLOCK = 128
 _CP_LENGTH_BUCKET = 1024
+# Fallback multimodal keys for vision models that do not declare IMAGE_INPUT_KEYS on the model class.
+_LEGACY_IMAGE_INPUT_KEYS = ("pixel_values", "image_grid_thw", "image_png", "image_png_lengths")
+
+
+def _model_image_input_keys(model: torch.nn.Module) -> frozenset[str]:
+    parameters = inspect.signature(model.forward).parameters
+    declared = getattr(model, "IMAGE_INPUT_KEYS", None)  # config-access-exempt: optional model declaration
+    candidates = _LEGACY_IMAGE_INPUT_KEYS if declared is None else declared
+    return frozenset(key for key in candidates if key in parameters)
 
 
 def _force_sum_reduction(model_parts: list[torch.nn.Module]) -> None:
@@ -100,10 +110,26 @@ class TitanTrainer(Configurable):
         self.optimizers = self.engine.optim.optimizers
         self.device = self.engine.device
         self.loss_fn = self.engine.loss_fn
+        if platforms.current_platform.trains_multimodal_encoders:
+            dtype = TORCH_DTYPE_MAP[config.training.mixed_precision_param]
+            for part in self.model_parts:
+                if hasattr(part, "attach_vision_tower"):  # config-access-exempt: only vision model parts define it
+                    part.attach_vision_tower(config.hf_assets_path, device=self.device, dtype=dtype)
+        self._image_input_keys = _model_image_input_keys(self.model_parts[0])
 
     @property
     def step(self) -> int:
         return self.engine.num_completed_steps
+
+    def _image_inputs(self, batch: dict) -> dict[str, torch.Tensor]:
+        images = batch.get("multimodal_train_inputs") or {}
+        unsupported = sorted(set(images) - self._image_input_keys)
+        if unsupported:
+            raise ValueError(
+                f"the batch carries multimodal inputs {unsupported} that "
+                f"{type(self.model_parts[0]).__name__}.forward does not take"
+            )
+        return dict(images)
 
     def padded_length(self, n_tokens: int) -> int:
         if self.parallelism.pp_enabled or not platforms.current_platform.dynamic_shapes:
@@ -157,6 +183,7 @@ class TitanTrainer(Configurable):
                 "input": tokens.to(self.device),
                 "labels": torch.full_like(tokens, index, dtype=torch.long, device=self.device),
                 "positions": positions.to(self.device),
+                **self._image_inputs(batch),
             }
             with self.parallelism.activate_spmd():
                 prepared.append(

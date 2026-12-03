@@ -81,6 +81,7 @@ def _args(**overrides) -> Namespace:
         dump_details=None,
         multi_lora=False,
         multimodal_keys=None,
+        multimodal_token_space_processing=False,
     )
     return Namespace(**{**base, **overrides})
 
@@ -622,6 +623,8 @@ def test_tpu_refuses_multimodal_training(monkeypatch, on_tpu):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     with pytest.raises(ValueError, match="multimodal training is not supported"):
         validate_torchtitan_args(_tpu_args(multimodal_keys={"image": "images"}))
+    with pytest.raises(ValueError, match="--multimodal-token-space-processing"):
+        validate_torchtitan_args(_tpu_args(multimodal_token_space_processing=True))
     validate_torchtitan_args(_tpu_args())
 
 
