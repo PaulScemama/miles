@@ -26,6 +26,7 @@ from miles.backends.torchtitan_utils.models.inkling2.model import (
     Inkling2Model,
     LoopQueries,
 )
+from miles.backends.torchtitan_utils.models.inkling2.vision import DEFAULT_IMAGE_TOKEN_ID
 
 __all__ = ["build_model_config", "dist_muon_layouts"]
 
@@ -71,6 +72,7 @@ class _Architecture:
     num_passes: int
     gate_rank: int
     max_context_length: int
+    image_token_id: int | None
 
     @classmethod
     def from_hf_config(cls, hf_config) -> "_Architecture":
@@ -78,6 +80,22 @@ class _Architecture:
         text = text if isinstance(text, dict) else text.to_dict()
         _require_supported(text)
         loop = text["loop_config"]
+        has_vision = (
+            getattr(hf_config, "vision_config", None) is not None
+        )  # config-access-exempt: text-only configs omit vision_config
+        explicit_image_token_id = getattr(
+            hf_config, "image_token_id", None
+        )  # config-access-exempt: optional multimodal key
+        image_token_id = (
+            int(explicit_image_token_id)
+            if explicit_image_token_id is not None
+            else (DEFAULT_IMAGE_TOKEN_ID if has_vision else None)
+        )
+        vocab_size = text["vocab_size"]
+        if image_token_id is not None and not (0 < image_token_id < vocab_size):
+            raise ValueError(
+                f"image_token_id {image_token_id} must satisfy 0 < image_token_id < vocab_size ({vocab_size})"
+            )
         return cls(
             dim=text["hidden_size"],
             num_layers=text["num_hidden_layers"],
@@ -112,6 +130,7 @@ class _Architecture:
             num_passes=loop["num_passes"],
             gate_rank=loop["gate_rank"],
             max_context_length=text["model_max_length"],
+            image_token_id=image_token_id,
         )
 
 
@@ -261,6 +280,7 @@ def build_model_config(
         final_logit_softcapping=arch.final_logit_softcapping,
         log_scaling_n_floor=arch.log_scaling_n_floor,
         log_scaling_alpha=arch.log_scaling_alpha,
+        image_token_id=arch.image_token_id,
     )
 
 
