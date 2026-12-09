@@ -6,7 +6,7 @@ import time
 
 import torch
 import torch.distributed.checkpoint as dist_cp
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, AutoModelForImageTextToText
 from typing_extensions import override
 
 from miles.utils.hf_utils.config import load_hf_config
@@ -120,7 +120,8 @@ def _convert_fsdp_to_hf(
     tensor_items = {k: v for k, v in state_dict.items() if isinstance(v, torch.Tensor)}
 
     config = load_hf_config(origin_hf_dir)
-    hf_model = AutoModelForCausalLM.from_config(config)
+    model_cls = AutoModelForImageTextToText if hasattr(config, "vision_config") else AutoModelForCausalLM
+    hf_model = model_cls.from_config(config, trust_remote_code=True, torch_dtype=torch.bfloat16)
     target_keys = set(hf_model.state_dict().keys())
 
     best_prefix, best_match = _strip_best_prefix(list(tensor_items.keys()), target_keys)
@@ -136,8 +137,8 @@ def _convert_fsdp_to_hf(
             "Please pass the checkpoint directory (e.g. iter_xxx or iter_xxx/model)."
         )
 
-    missing, unexpected = hf_model.load_state_dict(model_state, strict=False)
-    print(f"Missing keys: {missing}\nUnexpected keys: {unexpected}")
+    missing, unexpected = hf_model.load_state_dict(model_state, strict=False, assign=True)
+    print(f"Missing keys ({len(missing)}): {missing[:20]}\nUnexpected keys ({len(unexpected)}): {unexpected[:20]}")
 
     os.makedirs(output_dir, exist_ok=True)
     hf_model.save_pretrained(output_dir, safe_serialization=True)

@@ -128,11 +128,12 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         self.model = model
 
         if args.backend.gradient_checkpointing:
-            self.model.gradient_checkpointing_enable()
+            self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
+        trainable_params = [p for p in self.model.parameters() if p.requires_grad]
         if args.backend.optimizer == "adam":
             self.optimizer = torch.optim.AdamW(
-                self.model.parameters(),
+                trainable_params,
                 lr=args.backend.lr,
                 betas=(args.backend.adam_beta1, args.backend.adam_beta2),
                 eps=args.backend.adam_eps,
@@ -437,6 +438,14 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
 
         if batch.get("multimodal_train_inputs"):
             model_args.update(batch["multimodal_train_inputs"])
+            # For single-document VLM microbatches without precomputed 3D mRoPE position_ids,
+            # let the HF VLM compute 3D mRoPE from input_ids + image_grid_thw.
+            if (
+                model_args["position_ids"] is not None
+                and model_args["position_ids"].dim() == 2
+                and len(batch["unconcat_tokens"]) == 1
+            ):
+                model_args["position_ids"] = None
 
         return model_args
 
@@ -461,8 +470,16 @@ def apply_fsdp2(model, mesh=None, cpu_offload=False, *, args, param_dtype=None, 
     modules = [
         module
         for name, module in model.named_modules()
-        if module.__class__.__name__ in layer_cls_to_wrap
-        or (isinstance(module, torch.nn.Embedding) and not model.config.tie_word_embeddings)
+        if (
+            module.__class__.__name__ in layer_cls_to_wrap
+            or (isinstance(module, torch.nn.Embedding) and not model.config.tie_word_embeddings)
+        )
+        # Keep a frozen vision tower under root FSDP so text-only and multimodal ranks
+        # never enter mismatched per-block vision all-gathers.
+        and not (
+            name.startswith(("model.visual.", "visual."))
+            and all(not p.requires_grad for p in module.parameters())
+        )
     ]
 
     if param_dtype is None:

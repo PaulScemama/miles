@@ -1,0 +1,39 @@
+"""Qwen4-MoE (`qwen4_moe`, `qwen4_moe_text`): GatedDeltaNet + QSA + PLE + vision encoder.
+
+Per-document packing resets mirror Qwen3.5 (kept out of the vision tower). The 41 GB frozen PLE n-gram
+table (`ple.ple_embedding.ngram_embedding`) and the vision tower (`model.visual`) are kept frozen so Adam
+allocates no state for them and mixed text-only/multimodal ranks stay symmetric under FSDP2.
+"""
+
+import logging
+
+from miles.backends.fsdp_utils.adaptations.arch_adapter import ArchAdapter
+from miles.backends.fsdp_utils.adaptations.packing import hf_packing_kwargs, keep_packing_kwargs_out_of_vision
+
+logger = logging.getLogger(__name__)
+
+
+class Qwen4MoeAdapter(ArchAdapter):
+    model_types = frozenset({"qwen4_moe", "qwen4_moe_text"})
+
+    def packing_kwargs(self, *, cu_seqlens, cu_seqlens_host, max_seqlen, num_documents):
+        # GatedDeltaNet reads seq_idx and cu_seq_lens_q from **kwargs; keep packing kwargs out of visual.
+        return hf_packing_kwargs(cu_seqlens=cu_seqlens, cu_seqlens_host=cu_seqlens_host, max_seqlen=max_seqlen)
+
+    def patch_model(self, model, args):
+        keep_packing_kwargs_out_of_vision(model)
+        frozen_ple = 0
+        frozen_vis = 0
+        for name, param in model.named_parameters():
+            if "ple.ple_embedding.ngram_embedding" in name:
+                param.requires_grad = False
+                frozen_ple += param.numel()
+            elif name.startswith(("model.visual.", "visual.")):
+                param.requires_grad = False
+                frozen_vis += param.numel()
+        if frozen_ple or frozen_vis:
+            logger.info(
+                "Qwen4MoeAdapter froze %.2fB PLE n-gram params and %.2fB vision params",
+                frozen_ple / 1e9,
+                frozen_vis / 1e9,
+            )
