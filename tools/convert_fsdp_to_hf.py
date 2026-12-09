@@ -140,6 +140,10 @@ def _convert_fsdp_to_hf(
     missing, unexpected = hf_model.load_state_dict(model_state, strict=False, assign=True)
     print(f"Missing keys ({len(missing)}): {missing[:20]}\nUnexpected keys ({len(unexpected)}): {unexpected[:20]}")
 
+    target_dtype = getattr(config, "dtype", None) or getattr(config, "torch_dtype", None)
+    if target_dtype == torch.bfloat16 or target_dtype == "bfloat16":
+        hf_model = hf_model.to(torch.bfloat16)
+
     os.makedirs(output_dir, exist_ok=True)
     hf_model.save_pretrained(output_dir, safe_serialization=True)
     print(f"Model weights saved to {output_dir}")
