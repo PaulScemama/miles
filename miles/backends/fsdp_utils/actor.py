@@ -499,8 +499,13 @@ def apply_fsdp2(model, mesh=None, cpu_offload=False, *, args, param_dtype=None, 
         "mesh": mesh,
     }
 
-    # fully_shard each layer first, then the root model
-    for module in modules:
+    # fully_shard bottom-up (children before parents) so nested matched modules (e.g. an
+    # nn.Embedding inside a decoder layer) are never double-sharded onto the same mesh.
+    from torch.distributed.tensor import DTensor
+
+    for module in reversed(modules):
+        if any(isinstance(p, DTensor) for p in module.parameters(recurse=False)):
+            continue
         fully_shard(module, **fsdp_kwargs)
     fully_shard(model, **fsdp_kwargs)
 
