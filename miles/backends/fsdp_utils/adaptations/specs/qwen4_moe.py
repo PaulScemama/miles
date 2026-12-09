@@ -17,7 +17,10 @@ class Qwen4MoeAdapter(ArchAdapter):
     model_types = frozenset({"qwen4_moe", "qwen4_moe_text"})
 
     def packing_kwargs(self, *, cu_seqlens, cu_seqlens_host, max_seqlen, num_documents):
-        # GatedDeltaNet reads seq_idx and cu_seq_lens_q from **kwargs; keep packing kwargs out of visual.
+        # Single-document microbatches need no packing kwargs; passing seq_idx when causal_conv1d
+        # isn't installed makes transformers' reference causal_conv1d_fn refuse the call.
+        if num_documents <= 1:
+            return {}
         return hf_packing_kwargs(cu_seqlens=cu_seqlens, cu_seqlens_host=cu_seqlens_host, max_seqlen=max_seqlen)
 
     def patch_model(self, model, args):
