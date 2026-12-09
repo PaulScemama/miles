@@ -119,9 +119,12 @@ def _convert_fsdp_to_hf(
 
     tensor_items = {k: v for k, v in state_dict.items() if isinstance(v, torch.Tensor)}
 
+    from accelerate import init_empty_weights
+
     config = load_hf_config(origin_hf_dir)
     model_cls = AutoModelForImageTextToText if hasattr(config, "vision_config") else AutoModelForCausalLM
-    hf_model = model_cls.from_config(config, trust_remote_code=True, torch_dtype=torch.bfloat16)
+    with init_empty_weights():
+        hf_model = model_cls.from_config(config, trust_remote_code=True, dtype=torch.bfloat16)
     target_keys = set(hf_model.state_dict().keys())
 
     best_prefix, best_match = _strip_best_prefix(list(tensor_items.keys()), target_keys)
