@@ -148,7 +148,7 @@ def _convert_fsdp_to_hf(
         hf_model = hf_model.to(torch.bfloat16)
 
     os.makedirs(output_dir, exist_ok=True)
-    hf_model.save_pretrained(output_dir, safe_serialization=True)
+    hf_model.save_pretrained(output_dir, safe_serialization=True, max_shard_size="5GB")
     print(f"Model weights saved to {output_dir}")
 
 
