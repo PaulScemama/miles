@@ -235,6 +235,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
                 checkpoint_path,
                 trust_remote_code=True,
                 attn_implementation=effective_attn,
+                use_kernels=False,
             )
 
         patched_layers = 0
