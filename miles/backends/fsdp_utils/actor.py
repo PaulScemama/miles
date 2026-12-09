@@ -439,8 +439,13 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
 
         if batch.get("multimodal_train_inputs"):
             model_args.update(batch["multimodal_train_inputs"])
+            if (
+                ("image_grid_thw" in model_args or "video_grid_thw" in model_args)
+                and "mm_token_type_ids" not in model_args
+            ):
+                model_args["mm_token_type_ids"] = _build_mm_token_type_ids(model_args["input_ids"], self.hf_config)
             # For single-document VLM microbatches without precomputed 3D mRoPE position_ids,
-            # let the HF VLM compute 3D mRoPE from input_ids + image_grid_thw.
+            # let the HF VLM compute 3D mRoPE from input_ids + image_grid_thw + mm_token_type_ids.
             if (
                 model_args["position_ids"] is not None
                 and model_args["position_ids"].dim() == 2
@@ -449,6 +454,18 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
                 model_args["position_ids"] = None
 
         return model_args
+
+
+def _build_mm_token_type_ids(input_ids: torch.Tensor, hf_config) -> torch.Tensor:
+    """Derive HF VLM `mm_token_type_ids` (0=text, 1=image, 2=video) directly from padded `input_ids`."""
+    mm_types = torch.zeros_like(input_ids)
+    image_token_id = getattr(hf_config, "image_token_id", None)
+    if image_token_id is not None:
+        mm_types[input_ids == image_token_id] = 1
+    video_token_id = getattr(hf_config, "video_token_id", None)
+    if video_token_id is not None:
+        mm_types[input_ids == video_token_id] = 2
+    return mm_types
 
 
 @torch.no_grad()
