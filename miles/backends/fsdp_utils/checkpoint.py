@@ -15,6 +15,7 @@ from torch.distributed.checkpoint.stateful import Stateful
 from miles.backends.training_utils.checkpoint.tracker import CHECKPOINT_TRACKER_FILENAME
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
+from miles.utils.distributed_utils import get_gloo_group
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +122,7 @@ def load(actor: Any) -> dict[str, Any] | None:
     state_dict = {"model_state": model_state}
 
     try:
-        dcp.load(state_dict=state_dict, checkpoint_id=str(model_dir))
+        dcp.load(state_dict=state_dict, checkpoint_id=str(model_dir), process_group=get_gloo_group())
         logger.info(f"[FSDP] Loaded model from {model_dir}")
     except Exception as e:
         logger.error(f"[FSDP] Failed to load model from {model_dir}: {e}")
@@ -135,7 +136,7 @@ def load(actor: Any) -> dict[str, Any] | None:
         optimizer_state = OptimizerState(actor.model, actor.optimizer)
         optim_state_dict = {"optim_state": optimizer_state}
         try:
-            dcp.load(state_dict=optim_state_dict, checkpoint_id=str(optimizer_dir))
+            dcp.load(state_dict=optim_state_dict, checkpoint_id=str(optimizer_dir), process_group=get_gloo_group())
             logger.info(f"[FSDP] Loaded optimizer from {optimizer_dir}")
         except Exception as e:
             logger.warning(f"[FSDP] Failed to load optimizer from {optimizer_dir}: {e}")
@@ -150,7 +151,9 @@ def load(actor: Any) -> dict[str, Any] | None:
         lr_scheduler_state = LRSchedulerState(actor.lr_scheduler)
         lr_scheduler_state_dict = {"lr_scheduler_state": lr_scheduler_state}
         try:
-            dcp.load(state_dict=lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir))
+            dcp.load(
+                state_dict=lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir), process_group=get_gloo_group()
+            )
             logger.info(f"[FSDP] Loaded LR scheduler from {lr_scheduler_dir}")
         except Exception as e:
             logger.warning(f"[FSDP] Failed to load LR scheduler from {lr_scheduler_dir}: {e}")
@@ -221,12 +224,12 @@ def save(actor: Any, iteration: int) -> None:
         model_dir.mkdir(parents=True, exist_ok=True)
         optimizer_dir.mkdir(parents=True, exist_ok=True)
         lr_scheduler_dir.mkdir(parents=True, exist_ok=True)
-    dist.barrier()
+    dist.barrier(group=get_gloo_group())
 
-    # Save model weights
+    # Save model weights using Gloo for DCP planning metadata so NCCL gather quirks on older drivers never abort saves.
     model_state = ModelState(actor.model)
     state_dict = {"model_state": model_state}
-    dcp.save(state_dict, checkpoint_id=str(model_dir))
+    dcp.save(state_dict, checkpoint_id=str(model_dir), process_group=get_gloo_group())
 
     # Save optimizer state (skip if --no-save-optim is set)
     save_optimizer_state = not actor.args.backend.no_save_optim
@@ -235,7 +238,7 @@ def save(actor: Any, iteration: int) -> None:
     ):  # config-access-exempt: optimizer is absent when the actor has no training state
         optimizer_state = OptimizerState(actor.model, actor.optimizer)
         optim_state_dict = {"optim_state": optimizer_state}
-        dcp.save(optim_state_dict, checkpoint_id=str(optimizer_dir))
+        dcp.save(optim_state_dict, checkpoint_id=str(optimizer_dir), process_group=get_gloo_group())
 
     # Save LR scheduler state (skip if --no-save-optim is set)
     if (
@@ -243,7 +246,7 @@ def save(actor: Any, iteration: int) -> None:
     ):  # config-access-exempt: lr_scheduler is absent when the actor has no training state
         lr_scheduler_state = LRSchedulerState(actor.lr_scheduler)
         lr_scheduler_state_dict = {"lr_scheduler_state": lr_scheduler_state}
-        dcp.save(lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir))
+        dcp.save(lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir), process_group=get_gloo_group())
 
     if dist.get_rank() == 0:
         rng_state = {"torch": torch.get_rng_state()}
