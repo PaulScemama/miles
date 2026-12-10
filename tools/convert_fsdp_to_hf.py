@@ -154,15 +154,19 @@ def _convert_fsdp_to_hf(
 
 def copy_assets(origin_hf_dir: str, output_dir: str) -> None:
     for filename in os.listdir(origin_hf_dir):
-        if filename == "model.safetensors.index.json" or filename.endswith(".safetensors"):
+        if filename.startswith(".") or filename == "model.safetensors.index.json" or filename.endswith(".safetensors"):
             continue
         origin_filename = os.path.join(origin_hf_dir, filename)
+        dst = os.path.join(output_dir, filename)
+        if os.path.isdir(origin_filename):
+            print(f"copy dir from {origin_filename} to {dst}")
+            shutil.copytree(origin_filename, dst, dirs_exist_ok=True)
+            continue
         if not os.path.isfile(origin_filename):
             print(f"Skip {filename}, not a file.")
             continue
-        src, dst = origin_filename, os.path.join(output_dir, filename)
-        print(f"copy from {src} to {dst}")
-        shutil.copy(src, dst)
+        print(f"copy from {origin_filename} to {dst}")
+        shutil.copy(origin_filename, dst)
 
 
 if __name__ == "__main__":
