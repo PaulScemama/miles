@@ -28,6 +28,8 @@ class ArchAdapter:
     routing_replay: RoutingReplayAdapter | None = None
     # stock HF modeling takes the packed boundaries (FlashAttention-4 needs them); remote code may not
     passes_attention_packing_kwargs: bool = False
+    # Disable AdamW multi-tensor foreach on memory-bound architectures to avoid temporary buffer spikes.
+    optimizer_foreach: bool = True
 
     def resolve_precision(self, base: PrecisionPolicy, args: Namespace) -> PrecisionPolicy:
         """Adjust the backend's default precision policy for this architecture."""

@@ -52,15 +52,16 @@ def test_text_only_prompts_need_no_vision_dependencies(monkeypatch, prompt):
 
 
 @pytest.mark.parametrize(
-    "item",
+    ("item", "expected_item"),
     [
-        {"type": "image", "image": "a.png"},
-        {"type": "image_url", "image_url": {"url": "a.png"}},
-        {"image": "a.png"},
-        {"type": "video", "video": "a.mp4"},
+        ({"type": "image", "image": "a.png"}, {"type": "image", "image": "a.png"}),
+        ({"type": "image_url", "image_url": {"url": "a.png"}}, {"type": "image_url", "image_url": "a.png"}),
+        ({"type": "image_url", "image_url": "a.png"}, {"type": "image_url", "image_url": "a.png"}),
+        ({"image": "a.png"}, {"image": "a.png"}),
+        ({"type": "video", "video": "a.mp4"}, {"type": "video", "video": "a.mp4"}),
     ],
 )
-def test_vision_prompts_still_go_through_qwen_vl_utils(monkeypatch, item):
+def test_vision_prompts_still_go_through_qwen_vl_utils(monkeypatch, item, expected_item):
     calls = []
 
     def fake_process_vision_info(prompt, image_patch_size):
@@ -69,9 +70,10 @@ def test_vision_prompts_still_go_through_qwen_vl_utils(monkeypatch, item):
 
     monkeypatch.setitem(sys.modules, "qwen_vl_utils", SimpleNamespace(process_vision_info=fake_process_vision_info))
     prompt = [{"role": "user", "content": [item, {"type": "text", "text": "What is this?"}]}]
+    expected_prompt = [{"role": "user", "content": [expected_item, {"type": "text", "text": "What is this?"}]}]
     processor = SimpleNamespace(image_processor=SimpleNamespace(patch_size=16))
     assert process_vision_info(prompt, processor) == {"images": ["image"], "videos": None}
-    assert calls == [(prompt, 16)]
+    assert calls == [(expected_prompt, 16)]
 
 
 def test_vision_prompts_without_qwen_vl_utils_fail_loudly(monkeypatch):
