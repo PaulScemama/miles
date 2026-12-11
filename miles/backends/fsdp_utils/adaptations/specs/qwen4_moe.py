@@ -1,22 +1,25 @@
 """Qwen4-MoE (`qwen4_moe`, `qwen4_moe_text`): GatedDeltaNet + QSA + PLE + vision encoder.
 
 Per-document packing resets mirror Qwen3.5 (kept out of the vision tower). The frozen 41 GB PLE n-gram
-table (`ple.ple_embedding.ngram_embedding`) is kept host-resident on CPU via read-only `safetensors` mmap
+table (`ple.ple_embedding.ngram_embedding`) is kept host-resident on CPU via a shared read-only OS mmap
 (matching SGLang and HuggingFace's own `execution_device` path) so it uses 0 bytes of GPU VRAM and never
 triggers a 38 GiB FSDP2 all-gather; the 0.45B vision tower (`model.visual`) is frozen in bf16 so Adam
 allocates no state for it and mixed text-only/multimodal ranks stay symmetric under FSDP2.
 """
 
-import json
 import logging
+import os
 from pathlib import Path
 
+import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
 from miles.backends.fsdp_utils.adaptations.arch_adapter import ArchAdapter
 from miles.backends.fsdp_utils.adaptations.packing import hf_packing_kwargs, keep_packing_kwargs_out_of_vision
+from miles.utils.distributed_utils import get_gloo_group
 
 logger = logging.getLogger(__name__)
 
@@ -40,26 +43,31 @@ class _HostResidentEmbedding(nn.Module):
         return F.embedding(indices.to("cpu"), self._cpu_weight)
 
 
-def _load_tensor_from_hf_dir(hf_dir: str, tensor_name: str) -> torch.Tensor | None:
-    from safetensors import safe_open
+def _shared_mmap_ple_weight(orig: nn.Embedding, cache_path: Path) -> torch.Tensor:
+    """Persist the frozen bf16 PLE n-gram table once from rank 0 and share via OS copy-on-write mmap."""
+    shape = tuple(orig.weight.shape)
+    expected_bytes = int(orig.weight.numel()) * 2  # bfloat16 = 2 bytes
 
-    root = Path(hf_dir)
-    index_path = root / "model.safetensors.index.json"
-    shard_path: Path | None = None
-    if index_path.is_file():
-        weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map") or {}
-        rel = weight_map.get(tensor_name)
-        if rel:
-            shard_path = root / rel
-    elif (root / "model.safetensors").is_file():
-        shard_path = root / "model.safetensors"
-    if shard_path is None or not shard_path.is_file():
-        return None
-    with safe_open(str(shard_path), framework="pt", device="cpu") as f:
-        if tensor_name not in f.keys():
-            return None
-        t = f.get_tensor(tensor_name)
-        return t if t.dtype == torch.bfloat16 else t.to(torch.bfloat16)
+    if not (cache_path.is_file() and cache_path.stat().st_size == expected_bytes):
+        if orig.weight.device.type != "meta":
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache_path.with_name(cache_path.name + f".part.{os.getpid()}")
+            w_bf16 = orig.weight.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+            mm = np.memmap(tmp, dtype=np.uint16, mode="w+", shape=shape)
+            mm[:] = w_bf16.view(torch.uint16).numpy()
+            mm.flush()
+            del mm, w_bf16
+            os.replace(tmp, cache_path)
+            logger.info("Qwen4MoeAdapter wrote shared CPU PLE mmap cache %s (%.2f GiB)", cache_path, expected_bytes / (1024**3))
+
+    if dist.is_initialized():
+        dist.barrier(group=get_gloo_group())
+
+    assert cache_path.is_file() and cache_path.stat().st_size == expected_bytes, (
+        f"missing shared PLE mmap cache {cache_path} (expected {expected_bytes} bytes)"
+    )
+    arr = np.memmap(cache_path, dtype=np.uint16, mode="c", shape=shape)
+    return torch.from_numpy(arr).view(torch.bfloat16)
 
 
 class Qwen4MoeAdapter(ArchAdapter):
@@ -75,8 +83,14 @@ class Qwen4MoeAdapter(ArchAdapter):
     def patch_model(self, model, args):
         keep_packing_kwargs_out_of_vision(model)
 
-        # Move the frozen 41 GB PLE n-gram table out of GPU / FSDP2 onto host-resident CPU mmap.
-        hf_ckpt = getattr(args, "hf_checkpoint", None) if args is not None else None
+        hf_ckpt = (
+            getattr(args, "hf_checkpoint", None)
+            or getattr(getattr(args, "backend", None), "hf_checkpoint", None)
+            or getattr(getattr(model, "config", None), "_name_or_path", None)
+        )
+        cache_dir = Path(hf_ckpt) if hf_ckpt and Path(hf_ckpt).is_dir() else Path("/tmp/miles-qwen4-ple")
+
+        # Move the frozen 41 GB PLE n-gram table out of GPU / FSDP2 onto shared CPU mmap across all ranks.
         offloaded_ple = 0
         for mod_name, module in model.named_modules():
             if not (mod_name.endswith("ple.ple_embedding") and hasattr(module, "ngram_embedding")):
@@ -84,32 +98,22 @@ class Qwen4MoeAdapter(ArchAdapter):
             orig = module.ngram_embedding
             if isinstance(orig, _HostResidentEmbedding):
                 continue
-            full_key = f"{mod_name}.ngram_embedding.weight"
-            cpu_w = _load_tensor_from_hf_dir(hf_ckpt, full_key) if hf_ckpt else None
-            if cpu_w is None and orig.weight.device.type != "meta":
-                cpu_w = orig.weight.detach().to("cpu", dtype=torch.bfloat16)
-            if cpu_w is not None:
-                offloaded_ple += cpu_w.numel()
-                module.ngram_embedding = _HostResidentEmbedding(cpu_w)
+            cache_path = cache_dir / f".ple_ngram_bf16_{mod_name.replace('.', '_')}.bin"
+            cpu_w = _shared_mmap_ple_weight(orig, cache_path)
+            offloaded_ple += cpu_w.numel()
+            module.ngram_embedding = _HostResidentEmbedding(cpu_w)
 
-        frozen_ple = 0
         frozen_vis = 0
         for name, param in model.named_parameters():
-            if "ple.ple_embedding.ngram_embedding" in name:
-                param.requires_grad = False
-                if param.is_floating_point() and param.dtype != torch.bfloat16:
-                    param.data = param.data.to(torch.bfloat16)
-                frozen_ple += param.numel()
-            elif name.startswith(("model.visual.", "visual.")):
+            if name.startswith(("model.visual.", "visual.")):
                 param.requires_grad = False
                 if param.is_floating_point() and param.dtype != torch.bfloat16:
                     param.data = param.data.to(torch.bfloat16)
                 frozen_vis += param.numel()
-        if offloaded_ple or frozen_ple or frozen_vis:
+        if offloaded_ple or frozen_vis:
             logger.info(
-                "Qwen4MoeAdapter host-offloaded %.2fB PLE n-gram params (CPU mmap) and froze %.2fB PLE / %.2fB vision params",
+                "Qwen4MoeAdapter host-offloaded %.2fB PLE n-gram params (shared CPU mmap) and froze %.2fB vision params",
                 offloaded_ple / 1e9,
-                frozen_ple / 1e9,
                 frozen_vis / 1e9,
             )
 
