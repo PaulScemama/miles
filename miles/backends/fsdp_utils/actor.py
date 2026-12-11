@@ -241,7 +241,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
             "trust_remote_code": True,
             "attn_implementation": effective_attn,
         }
-        if "use_kernels" in inspect.signature(PreTrainedModel.from_pretrained).parameters:
+        if hasattr(PreTrainedModel, "set_use_kernels"):
             from_pretrained_kwargs["use_kernels"] = False
 
         with init_context():
