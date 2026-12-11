@@ -25,6 +25,8 @@ class FSDPHfWeightIterator(HfWeightIteratorBase):
         pending: deque[tuple[str, torch.Tensor, torch.Tensor]] = deque()
         pending_bytes = 0
         for name, param in self.model.state_dict().items():
+            if not self._arch_adapter.should_sync_param(name, param):
+                continue
             pending.append((name, param, gather_full_param(param, async_op=True)))
             pending_bytes += param.numel() * param.element_size()
             if pending_bytes >= self.args.update_weight_buffer_size:

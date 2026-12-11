@@ -13,10 +13,31 @@ from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_di
 from torch.distributed.checkpoint.stateful import Stateful
 
 from miles.backends.training_utils.checkpoint.tracker import CHECKPOINT_TRACKER_FILENAME
+from miles.utils import distributed_utils
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 
 logger = logging.getLogger(__name__)
+
+
+def _dcp_process_group():
+    """Return Gloo process group for DCP metadata coordination when initialized, else None."""
+    if dist.is_initialized() and distributed_utils.GLOO_GROUP is not None:
+        return distributed_utils.GLOO_GROUP
+    return None
+
+
+def _dcp_kwargs() -> dict[str, Any]:
+    pg = _dcp_process_group()
+    return {"process_group": pg} if pg is not None else {}
+
+
+def _barrier() -> None:
+    pg = _dcp_process_group()
+    if pg is not None:
+        dist.barrier(group=pg)
+    else:
+        dist.barrier()
 
 
 class ModelState(Stateful):
@@ -121,7 +142,7 @@ def load(actor: Any) -> dict[str, Any] | None:
     state_dict = {"model_state": model_state}
 
     try:
-        dcp.load(state_dict=state_dict, checkpoint_id=str(model_dir))
+        dcp.load(state_dict=state_dict, checkpoint_id=str(model_dir), **_dcp_kwargs())
         logger.info(f"[FSDP] Loaded model from {model_dir}")
     except Exception as e:
         logger.error(f"[FSDP] Failed to load model from {model_dir}: {e}")
@@ -135,7 +156,7 @@ def load(actor: Any) -> dict[str, Any] | None:
         optimizer_state = OptimizerState(actor.model, actor.optimizer)
         optim_state_dict = {"optim_state": optimizer_state}
         try:
-            dcp.load(state_dict=optim_state_dict, checkpoint_id=str(optimizer_dir))
+            dcp.load(state_dict=optim_state_dict, checkpoint_id=str(optimizer_dir), **_dcp_kwargs())
             logger.info(f"[FSDP] Loaded optimizer from {optimizer_dir}")
         except Exception as e:
             logger.warning(f"[FSDP] Failed to load optimizer from {optimizer_dir}: {e}")
@@ -150,7 +171,7 @@ def load(actor: Any) -> dict[str, Any] | None:
         lr_scheduler_state = LRSchedulerState(actor.lr_scheduler)
         lr_scheduler_state_dict = {"lr_scheduler_state": lr_scheduler_state}
         try:
-            dcp.load(state_dict=lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir))
+            dcp.load(state_dict=lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir), **_dcp_kwargs())
             logger.info(f"[FSDP] Loaded LR scheduler from {lr_scheduler_dir}")
         except Exception as e:
             logger.warning(f"[FSDP] Failed to load LR scheduler from {lr_scheduler_dir}: {e}")
@@ -175,7 +196,7 @@ def load(actor: Any) -> dict[str, Any] | None:
 
 def finalize_load(actor: Any, checkpoint_payload: dict[str, Any] | None) -> None:
     if checkpoint_payload is None:
-        dist.barrier()
+        _barrier()
         return
 
     if checkpoint_payload.get("rng") is not None and not actor.args.backend.no_load_rng:
@@ -198,7 +219,7 @@ def finalize_load(actor: Any, checkpoint_payload: dict[str, Any] | None) -> None
             actor.args.start_rollout_id = iteration
 
     torch.cuda.synchronize()
-    dist.barrier()
+    _barrier()
 
 
 def save(actor: Any, iteration: int) -> None:
@@ -221,12 +242,12 @@ def save(actor: Any, iteration: int) -> None:
         model_dir.mkdir(parents=True, exist_ok=True)
         optimizer_dir.mkdir(parents=True, exist_ok=True)
         lr_scheduler_dir.mkdir(parents=True, exist_ok=True)
-    dist.barrier()
+    _barrier()
 
-    # Save model weights
+    # Save model weights using Gloo for DCP planning metadata so NCCL gather quirks on older drivers never abort saves.
     model_state = ModelState(actor.model)
     state_dict = {"model_state": model_state}
-    dcp.save(state_dict, checkpoint_id=str(model_dir))
+    dcp.save(state_dict, checkpoint_id=str(model_dir), **_dcp_kwargs())
 
     # Save optimizer state (skip if --no-save-optim is set)
     save_optimizer_state = not actor.args.backend.no_save_optim
@@ -235,7 +256,7 @@ def save(actor: Any, iteration: int) -> None:
     ):  # config-access-exempt: optimizer is absent when the actor has no training state
         optimizer_state = OptimizerState(actor.model, actor.optimizer)
         optim_state_dict = {"optim_state": optimizer_state}
-        dcp.save(optim_state_dict, checkpoint_id=str(optimizer_dir))
+        dcp.save(optim_state_dict, checkpoint_id=str(optimizer_dir), **_dcp_kwargs())
 
     # Save LR scheduler state (skip if --no-save-optim is set)
     if (
@@ -243,7 +264,7 @@ def save(actor: Any, iteration: int) -> None:
     ):  # config-access-exempt: lr_scheduler is absent when the actor has no training state
         lr_scheduler_state = LRSchedulerState(actor.lr_scheduler)
         lr_scheduler_state_dict = {"lr_scheduler_state": lr_scheduler_state}
-        dcp.save(lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir))
+        dcp.save(lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir), **_dcp_kwargs())
 
     if dist.get_rank() == 0:
         rng_state = {"torch": torch.get_rng_state()}
@@ -265,4 +286,4 @@ def save(actor: Any, iteration: int) -> None:
         tracker_file.write_text(str(step_id))
         logger.info(f"[FSDP] Saved checkpoint to {checkpoint_dir}")
 
-    dist.barrier()
+    _barrier()
