@@ -140,7 +140,52 @@ def _convert_fsdp_to_hf(
             "Please pass the checkpoint directory (e.g. iter_xxx or iter_xxx/model)."
         )
 
+    # Backfill frozen host-resident weights (e.g. Qwen4's 41 GB PLE n-gram table) from origin_hf_dir.
+    missing_from_dcp = sorted(target_keys - set(model_state.keys()))
+    if missing_from_dcp:
+        import json
+        from safetensors import safe_open
+
+        idx_path = os.path.join(origin_hf_dir, "model.safetensors.index.json")
+        weight_map = json.load(open(idx_path)).get("weight_map", {}) if os.path.isfile(idx_path) else {}
+        by_shard: dict[str, list[str]] = {}
+        for k in missing_from_dcp:
+            shard = weight_map.get(k) or ("model.safetensors" if os.path.isfile(os.path.join(origin_hf_dir, "model.safetensors")) else None)
+            if shard:
+                by_shard.setdefault(shard, []).append(k)
+        for shard, keys in by_shard.items():
+            with safe_open(os.path.join(origin_hf_dir, shard), framework="pt", device="cpu") as f:
+                for k in keys:
+                    model_state[k] = f.get_tensor(k)
+        print(f"Backfilled {sum(len(v) for v in by_shard.values())} frozen keys from {origin_hf_dir}: {missing_from_dcp[:10]}")
+
     missing, unexpected = hf_model.load_state_dict(model_state, strict=False, assign=True)
+    if missing:
+        # Backfill frozen host-resident tensors (e.g. Qwen4's 41 GB PLE n-gram table) from origin_hf_dir.
+        import json as _json
+        from safetensors import safe_open
+
+        index_path = os.path.join(origin_hf_dir, "model.safetensors.index.json")
+        weight_map = {}
+        if os.path.isfile(index_path):
+            with open(index_path, encoding="utf-8") as fh:
+                weight_map = _json.load(fh).get("weight_map") or {}
+        backfilled = {}
+        by_shard: dict[str, list[str]] = {}
+        for k in missing:
+            rel = weight_map.get(k)
+            if rel:
+                by_shard.setdefault(os.path.join(origin_hf_dir, rel), []).append(k)
+        for shard_path, keys in by_shard.items():
+            if os.path.isfile(shard_path):
+                with safe_open(shard_path, framework="pt", device="cpu") as sf:
+                    for k in keys:
+                        if k in sf.keys():
+                            backfilled[k] = sf.get_tensor(k)
+        if backfilled:
+            print(f"Backfilled {len(backfilled)} frozen key(s) from origin_hf_dir: {list(backfilled.keys())[:10]}")
+            model_state.update(backfilled)
+            missing, unexpected = hf_model.load_state_dict(model_state, strict=False, assign=True)
     print(f"Missing keys ({len(missing)}): {missing[:20]}\nUnexpected keys ({len(unexpected)}): {unexpected[:20]}")
 
     target_dtype = getattr(config, "dtype", None) or getattr(config, "torch_dtype", None)
