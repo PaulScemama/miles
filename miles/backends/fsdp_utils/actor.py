@@ -138,6 +138,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
                 betas=(args.backend.adam_beta1, args.backend.adam_beta2),
                 eps=args.backend.adam_eps,
                 weight_decay=args.backend.weight_decay,
+                foreach=False,
             )
         else:
             raise ValueError(f"Unsupported optimizer: {args.backend.optimizer}. Supported options: 'adam'")
