@@ -40,3 +40,9 @@ class Qwen4MoeAdapter(ArchAdapter):
                 frozen_ple / 1e9,
                 frozen_vis / 1e9,
             )
+
+    def should_sync_param(self, name: str, param) -> bool:
+        # The 41 GB PLE n-gram table and vision tower stay frozen and are never pushed to SGLang.
+        if "ple.ple_embedding.ngram_embedding" in name or name.startswith(("model.visual.", "visual.")):
+            return False
+        return True

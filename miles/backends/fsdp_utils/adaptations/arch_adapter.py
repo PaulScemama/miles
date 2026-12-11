@@ -54,3 +54,7 @@ class ArchAdapter:
     def param_transform(self, name: str, param: torch.Tensor) -> ParamExpand | None:
         """How to rewrite ``param`` for the rollout engine at weight sync, or None to stream it unchanged."""
         return None
+
+    def should_sync_param(self, name: str, param: torch.Tensor) -> bool:
+        """Whether ``param`` should be gathered and pushed to the rollout engine at weight sync."""
+        return True
