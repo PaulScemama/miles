@@ -7,6 +7,8 @@ allocates no state for them and mixed text-only/multimodal ranks stay symmetric 
 
 import logging
 
+import torch
+
 from miles.backends.fsdp_utils.adaptations.arch_adapter import ArchAdapter
 from miles.backends.fsdp_utils.adaptations.packing import hf_packing_kwargs, keep_packing_kwargs_out_of_vision
 
@@ -30,9 +32,13 @@ class Qwen4MoeAdapter(ArchAdapter):
         for name, param in model.named_parameters():
             if "ple.ple_embedding.ngram_embedding" in name:
                 param.requires_grad = False
+                if param.is_floating_point() and param.dtype != torch.bfloat16:
+                    param.data = param.data.to(torch.bfloat16)
                 frozen_ple += param.numel()
             elif name.startswith(("model.visual.", "visual.")):
                 param.requires_grad = False
+                if param.is_floating_point() and param.dtype != torch.bfloat16:
+                    param.data = param.data.to(torch.bfloat16)
                 frozen_vis += param.numel()
         if frozen_ple or frozen_vis:
             logger.info(
