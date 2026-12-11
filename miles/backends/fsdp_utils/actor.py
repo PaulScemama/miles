@@ -234,12 +234,14 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         use_triton_bridge = self.args.backend.attn_implementation == "triton" and torch.version.hip is not None
         effective_attn = "eager" if use_triton_bridge else self.args.backend.attn_implementation
 
+        from transformers import PreTrainedModel
+
         model_cls = self._get_model_cls()
         from_pretrained_kwargs: dict[str, object] = {
             "trust_remote_code": True,
             "attn_implementation": effective_attn,
         }
-        if "use_kernels" in inspect.signature(model_cls.from_pretrained).parameters:
+        if "use_kernels" in inspect.signature(PreTrainedModel.from_pretrained).parameters:
             from_pretrained_kwargs["use_kernels"] = False
 
         with init_context():
