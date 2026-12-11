@@ -47,6 +47,13 @@ class Qwen4MoeAdapter(ArchAdapter):
                 frozen_vis / 1e9,
             )
 
+        # Flush fragmented caching-allocator blocks immediately around the 38.15 GiB PLE n-gram
+        # FSDP2 all-gather (needed when expandable_segments is disabled for colocated SGLang).
+        for name, module in model.named_modules():
+            if name.endswith("ple.ple_embedding") and hasattr(module, "ngram_embedding"):
+                module.register_forward_pre_hook(lambda _m, _inp: torch.cuda.empty_cache())
+                module.register_forward_hook(lambda _m, _inp, _out: torch.cuda.empty_cache())
+
     def should_sync_param(self, name: str, param) -> bool:
         # The 41 GB PLE n-gram table and vision tower stay frozen and are never pushed to SGLang.
         if "ple.ple_embedding.ngram_embedding" in name or name.startswith(("model.visual.", "visual.")):
