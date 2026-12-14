@@ -10,8 +10,10 @@ Adam allocates no state for it and mixed text-only/multimodal ranks stay symmetr
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -200,6 +202,81 @@ def _shared_mmap_ple_weight(
     return torch.from_numpy(arr).view(torch.bfloat16)
 
 
+def _patch_qsa_indexer_chunked(model: nn.Module, *, query_chunk_size: int = 4096) -> int:
+    """Chunk QSA indexer scoring over query blocks under `torch.no_grad()` so 64K context avoids O(T^2 * H) VRAM."""
+    patched = 0
+    seen_cls: set[type] = set()
+    for module in model.modules():
+        cls = type(module)
+        if cls.__name__ != "Qwen4MoeTextQSAIndexer" or cls in seen_cls:
+            continue
+        seen_cls.add(cls)
+        if getattr(cls, "_miles_chunked_qsa_patched", False):
+            continue
+        mod = inspect.getmodule(cls)
+        apply_rope = getattr(mod, "apply_rotary_pos_emb", None)
+        prep_groups = getattr(mod, "prepare_compression_groups", None)
+        select_idx = getattr(mod, "select_compression_indices", None)
+        if not (apply_rope and prep_groups and select_idx):
+            continue
+
+        def _chunked_forward(
+            self,
+            hidden_states: torch.Tensor,
+            position_embeddings: tuple[torch.Tensor, torch.Tensor],
+            attention_mask: torch.Tensor,
+            cache=None,
+            **kwargs,
+        ) -> torch.Tensor:
+            if cache is None and "past_key_values" in kwargs:
+                cache = kwargs.pop("past_key_values")
+            # Indexer outputs integer `topk_indices` (non-differentiable). Computing `scores` under
+            # `torch.no_grad()` in 4,096-token query blocks yields identical indices at ~32x lower peak VRAM.
+            with torch.no_grad():
+                batch_size, seq_length, _ = hidden_states.shape
+                hidden_shape = (batch_size, seq_length, -1, self.index_head_dim)
+                group_size = self.compress_ratio
+                tail = cache.get_compression_tail(self.layer_idx) if cache is not None else None
+
+                cos, sin = position_embeddings
+                qk = self.index_qk_proj(hidden_states)
+                q, k = torch.split(
+                    qk, [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1
+                )
+                q = self.q_layernorm(q.reshape(*hidden_shape))
+                q = apply_rope(q, cos=cos, sin=sin, unsqueeze_dim=2)
+                k = k.reshape(*hidden_shape).squeeze(2)
+
+                rope_dim = cos.shape[-1]
+                states = torch.cat((k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
+                groups, tail = prep_groups(states, attention_mask, group_size=group_size, tail=tail, **kwargs)
+                keys, cos_groups, sin_groups = groups.split([self.index_head_dim, rope_dim, rope_dim], dim=-1)
+
+                k = self.k_layernorm(keys.float().mean(dim=2).to(k.dtype))
+                k = apply_rope(
+                    k.unsqueeze(2), cos=cos_groups[:, :, 0], sin=sin_groups[:, :, 0], unsqueeze_dim=2
+                ).squeeze(2)
+                if cache is not None:
+                    k = cache.update_compressed_states(
+                        k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
+                    )
+
+                k_f = k.float()
+                denom = math.sqrt(self.index_head_dim)
+                scores = q.new_empty((batch_size, seq_length, k_f.shape[1]), dtype=torch.float32)
+                for q0 in range(0, seq_length, query_chunk_size):
+                    q1 = min(q0 + query_chunk_size, seq_length)
+                    chunk_scores = torch.einsum("bqhd,bkd->bqhk", q[:, q0:q1].float(), k_f)
+                    scores[:, q0:q1] = chunk_scores.relu_().sum(dim=-2) / denom
+
+                return select_idx(scores, attention_mask, self.token_budget, group_size=group_size, **kwargs)
+
+        cls.forward = _chunked_forward
+        cls._miles_chunked_qsa_patched = True
+        patched += 1
+    return patched
+
+
 class Qwen4MoeAdapter(ArchAdapter):
     model_types = frozenset({"qwen4_moe", "qwen4_moe_text"})
     optimizer_foreach = False
@@ -213,6 +290,8 @@ class Qwen4MoeAdapter(ArchAdapter):
 
     def patch_model(self, model, args):
         keep_packing_kwargs_out_of_vision(model)
+        if _patch_qsa_indexer_chunked(model):
+            logger.info("Qwen4MoeAdapter enabled query-chunked no-grad QSA indexer scoring (chunk=4096)")
 
         # Prefer model.config._name_or_path so ref_model uses ref_load rather than the actor's hf_checkpoint.
         ckpt_id = (
