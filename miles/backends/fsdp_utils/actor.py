@@ -1,3 +1,4 @@
+import inspect
 import logging
 import os
 from contextlib import contextmanager, nullcontext
@@ -5,6 +6,7 @@ from functools import partial
 
 import torch
 import torch.distributed as dist
+from torch.distributed.tensor import DTensor
 
 from miles.backends.fsdp_utils import checkpoint
 from miles.backends.fsdp_utils.adaptations import routing_replay
@@ -126,17 +128,20 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         )
 
         self.model = model
+        self._accepts_mm_token_type_ids = "mm_token_type_ids" in inspect.signature(self.model.forward).parameters
 
         if args.backend.gradient_checkpointing:
-            self.model.gradient_checkpointing_enable()
+            self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
+        trainable_params = [p for p in self.model.parameters() if p.requires_grad]
         if args.backend.optimizer == "adam":
             self.optimizer = torch.optim.AdamW(
-                self.model.parameters(),
+                trainable_params,
                 lr=args.backend.lr,
                 betas=(args.backend.adam_beta1, args.backend.adam_beta2),
                 eps=args.backend.adam_eps,
                 weight_decay=args.backend.weight_decay,
+                foreach=self.arch_adapter.optimizer_foreach,
             )
         else:
             raise ValueError(f"Unsupported optimizer: {args.backend.optimizer}. Supported options: 'adam'")
@@ -229,12 +234,18 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         use_triton_bridge = self.args.backend.attn_implementation == "triton" and torch.version.hip is not None
         effective_attn = "eager" if use_triton_bridge else self.args.backend.attn_implementation
 
+        from transformers import PreTrainedModel
+
+        model_cls = self._get_model_cls()
+        from_pretrained_kwargs: dict[str, object] = {
+            "trust_remote_code": True,
+            "attn_implementation": effective_attn,
+        }
+        if hasattr(PreTrainedModel, "set_use_kernels"):
+            from_pretrained_kwargs["use_kernels"] = False
+
         with init_context():
-            model = self._get_model_cls().from_pretrained(
-                checkpoint_path,
-                trust_remote_code=True,
-                attn_implementation=effective_attn,
-            )
+            model = model_cls.from_pretrained(checkpoint_path, **from_pretrained_kwargs)
 
         patched_layers = 0
         if use_triton_bridge:
@@ -437,8 +448,35 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
 
         if batch.get("multimodal_train_inputs"):
             model_args.update(batch["multimodal_train_inputs"])
+            if (
+                self._accepts_mm_token_type_ids
+                and ("image_grid_thw" in model_args or "video_grid_thw" in model_args)
+                and "mm_token_type_ids" not in model_args
+            ):
+                model_args["mm_token_type_ids"] = _build_mm_token_type_ids(model_args["input_ids"], self.hf_config)
+            # For single-document VLM microbatches without precomputed 3D mRoPE position_ids,
+            # let the HF VLM compute 3D mRoPE from input_ids + image_grid_thw + mm_token_type_ids.
+            if model_args["position_ids"] is not None and model_args["position_ids"].dim() == 2:
+                if len(batch["unconcat_tokens"]) > 1:
+                    raise ValueError(
+                        "Packed multi-document VLM microbatches require precomputed 3D mRoPE position_ids; "
+                        "set --micro-batch-size 1 (disable packing) for multimodal FSDP batches."
+                    )
+                model_args["position_ids"] = None
 
         return model_args
+
+
+def _build_mm_token_type_ids(input_ids: torch.Tensor, hf_config) -> torch.Tensor:
+    """Derive HF VLM `mm_token_type_ids` (0=text, 1=image, 2=video) directly from padded `input_ids`."""
+    mm_types = torch.zeros_like(input_ids)
+    image_token_id = getattr(hf_config, "image_token_id", None)
+    if image_token_id is not None:
+        mm_types[input_ids == image_token_id] = 1
+    video_token_id = getattr(hf_config, "video_token_id", None)
+    if video_token_id is not None:
+        mm_types[input_ids == video_token_id] = 2
+    return mm_types
 
 
 @torch.no_grad()
@@ -461,8 +499,16 @@ def apply_fsdp2(model, mesh=None, cpu_offload=False, *, args, param_dtype=None, 
     modules = [
         module
         for name, module in model.named_modules()
-        if module.__class__.__name__ in layer_cls_to_wrap
-        or (isinstance(module, torch.nn.Embedding) and not model.config.tie_word_embeddings)
+        if (
+            module.__class__.__name__ in layer_cls_to_wrap
+            or (isinstance(module, torch.nn.Embedding) and not model.config.tie_word_embeddings)
+        )
+        # Keep a frozen vision tower under root FSDP so text-only and multimodal ranks
+        # never enter mismatched per-block vision all-gathers.
+        and not (
+            (name in ("model.visual", "visual") or name.startswith(("model.visual.", "visual.")))
+            and all(not p.requires_grad for p in module.parameters())
+        )
     ]
 
     if param_dtype is None:
@@ -481,8 +527,11 @@ def apply_fsdp2(model, mesh=None, cpu_offload=False, *, args, param_dtype=None, 
         "mesh": mesh,
     }
 
-    # fully_shard each layer first, then the root model
-    for module in modules:
+    # fully_shard bottom-up (children before parents) so nested matched modules (e.g. an
+    # nn.Embedding inside a decoder layer) are never double-sharded onto the same mesh.
+    for module in reversed(modules):
+        if any(isinstance(p, DTensor) for p in module.parameters(recurse=False)):
+            continue
         fully_shard(module, **fsdp_kwargs)
     fully_shard(model, **fsdp_kwargs)
 

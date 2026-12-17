@@ -20,7 +20,11 @@ from tests.fast.fixtures.megatron_config_fixtures import encode_megatron_config,
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
 from miles.backends.fsdp_utils.arguments import build_fsdp_parser
-from miles.backends.megatron_utils.megatron_config import MegatronConfig, get_megatron_arg_parser
+from miles.backends.megatron_utils.megatron_config import (
+    MegatronConfig,
+    MegatronTrainerConfig,
+    get_megatron_arg_parser,
+)
 from miles.backends.sglang_utils.arguments import add_sglang_arguments, collect_eval_sglang_overrides
 from miles.backends.sglang_utils.arguments import validate_args as validate_sglang_args
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
@@ -37,6 +41,7 @@ from miles.utils.arguments import (
     _check_stop_token_replace_streaming_session,
     _compute_custom_inference_engine_provider_path,
     _compute_rollout_external,
+    _disable_weight_update_check_on_trained_load,
     _maybe_apply_dumper_overrides,
     _resolve_api_server_port,
     _resolve_ft_components,
@@ -1131,12 +1136,13 @@ class TestClusterBackend:
         with pytest.raises(AssertionError, match="--use-distributed-post"):
             miles_validate_args(args)
 
-    def test_refuses_a_kubernetes_run_that_uses_the_output_store(self):
-        """Its launcher renders engine commands before it points Mooncake at the in-cluster master."""
+    def test_a_kubernetes_run_may_use_the_output_store(self):
+        """Its engines name the store their pod address and the in-cluster master, so it has nothing to refuse."""
         args = self._parse(["--cluster-backend", "kubernetes", "--num-rollout", "1", "--use-output-store"])
 
-        with pytest.raises(AssertionError, match="--use-output-store"):
-            miles_validate_args(args)
+        miles_validate_args(args)
+
+        assert args.use_output_store
 
     def test_refuses_a_kubernetes_run_that_drives_multi_lora(self, tmp_path: Path, monkeypatch) -> None:
         """The multi-LoRA controller calls into RayWorkerManager, which this backend never instantiates."""
@@ -2026,6 +2032,16 @@ class TestIndepDpBatchSchedule:
         assert args.use_dynamic_batch_size
 
 
+def test_trainer_fault_tolerance_refuses_a_single_mooncake_replica():
+    """Trainers contribute the Mooncake segments, so a killed trainer would take the only copy of what it held."""
+    args = _parse_megatron_args(
+        ["--cluster-backend", "kubernetes", "--use-fault-tolerance", "--ft-components", "train"] + DYNAMIC_BATCH_ARGS
+    )
+
+    with pytest.raises(AssertionError, match="--mooncake-replica-num 2 or more"):
+        miles_validate_args(args)
+
+
 def test_rollout_fault_tolerance_rejects_a_dedicated_eval_fleet():
     """The eval fleet pins engine addresses once, so a healed eval cell would be skipped silently."""
     parser = get_megatron_arg_parser()
@@ -2449,39 +2465,61 @@ class TestSessionServerPauseGenerationMode:
         with pytest.raises(AssertionError, match="does not support --partial-rollout"):
             miles_validate_args(args)
 
-    @pytest.mark.parametrize(
-        ("extra", "expect_warning"),
-        [
-            (
-                ["--use-session-server", "--use-rollout-routing-replay", "--pause-generation-mode", "retract"],
-                True,
-            ),
-            (["--use-session-server", "--pause-generation-mode", "retract"], False),
-            (["--use-rollout-routing-replay", "--pause-generation-mode", "retract"], False),
-            (
-                [
-                    "--use-session-server",
-                    "--use-rollout-routing-replay",
-                    "--colocate",
-                    "--pause-generation-mode",
-                    "abort",
-                ],
-                False,
-            ),
-            (
-                ["--use-session-server", "--use-rollout-routing-replay", "--pause-generation-mode", "in_place"],
-                False,
-            ),
-        ],
-    )
-    def test_retract_r3_warning(self, caplog, extra, expect_warning):
-        args = self._parse(extra)
+    @pytest.mark.parametrize("version", ["v1", "v2"])
+    @pytest.mark.parametrize("mode", ["abort", "in_place", "retract"])
+    def test_r3_warns_only_retract_about_retracted_turns(self, caplog, version, mode):
+        args = self._parse(
+            ["--use-session-server", version, "--use-rollout-routing-replay", "--pause-generation-mode", mode]
+        )
 
         with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
             miles_validate_args(args)
 
-        warned = any("R3 payloads can become very large" in record.message for record in caplog.records)
-        assert warned is expect_warning
+        warned = any("a turn retracted while decoding" in record.message for record in caplog.records)
+        assert warned is (mode == "retract")
+        assert not any("R3 payloads can become very large" in record.message for record in caplog.records)
+
+    def test_r3_retract_warning_is_silent_with_forcing(self, caplog):
+        args = self._parse(
+            [
+                "--use-session-server",
+                "--use-rollout-routing-replay",
+                "--use-rollout-routing-replay-forcing",
+                "--pause-generation-mode",
+                "retract",
+            ]
+        )
+
+        with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
+            miles_validate_args(args)
+
+        assert not any("a turn retracted while decoding" in record.message for record in caplog.records)
+
+
+class TestRoutingReplayForcingValidation:
+    _R3_V1 = ["--use-rollout-routing-replay", "--use-session-server"]
+
+    def _validate(self, extra):
+        argv = ["--use-rollout-routing-replay-forcing", *extra, "--num-rollout", "1", *REQUIRED_ARGS]
+        miles_validate_args(get_megatron_arg_parser().parse_args(argv))
+
+    @pytest.mark.parametrize("policy", [[], ["--sglang-router-policy", "consistent_hashing"]])
+    def test_a_v1_session_layout_that_pins_sessions_passes(self, policy):
+        self._validate([*self._R3_V1, *policy])
+
+    @pytest.mark.parametrize(
+        ("extra", "reason"),
+        [
+            (["--use-session-server"], "and --use-session-server v1"),
+            (["--use-rollout-routing-replay"], "and --use-session-server v1"),
+            ([*_R3_V1, "v2"], "and --use-session-server v1"),
+            ([*_R3_V1, "--router", "miles"], "pins a session to one engine"),
+            ([*_R3_V1, "--sglang-router-policy", "round_robin"], "pins a session to one engine"),
+        ],
+    )
+    def test_a_layout_forcing_cannot_serve_is_refused(self, extra, reason):
+        with pytest.raises(ValueError, match=reason):
+            self._validate(extra)
 
 
 class TestSnapshotEvalValidation:
@@ -2661,6 +2699,32 @@ class TestAllowTruncatedContinuationResolution:
         miles_validate_args(args)
 
         assert args.allow_truncated_continuation is False
+
+
+class TestSessionFitMaxSeqLenValidation:
+    def _parse(self, extra):
+        parser = get_megatron_arg_parser()
+        return parser.parse_args(extra + ["--num-rollout", "1"] + REQUIRED_ARGS)
+
+    def test_it_is_accepted_with_session_server_v2_and_a_limit(self):
+        args = self._parse(["--use-session-server", "v2", "--max-seq-len", "4096", "--session-fit-max-seq-len"])
+
+        miles_validate_args(args)
+
+        assert args.session_fit_max_seq_len is True
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            ["--max-seq-len", "4096"],
+            ["--use-session-server", "--max-seq-len", "4096"],
+            ["--use-session-server", "v2"],
+        ],
+    )
+    def test_it_requires_session_server_v2_and_a_limit(self, extra):
+        args = self._parse([*extra, "--session-fit-max-seq-len"])
+        with pytest.raises(ValueError, match="requires --use-session-server v2 and --max-seq-len"):
+            miles_validate_args(args)
 
 
 class TestAllowStopTokenReplaceResolution:
@@ -3999,12 +4063,7 @@ class TestWeightTransferModeSelection:
         "body,extra,error",
         [
             ("update_weight_transfer_mode: typo\n", [], "Unknown --update-weight-transfer-mode"),
-            ("update_weight_transfer_mode: broadcast_packed\n", ["--colocate"], "requires Megatron non-colocated"),
-            (
-                "update_weight_transfer_mode: broadcast_packed\n",
-                ["--train-backend", "fsdp"],
-                "requires Megatron non-colocated",
-            ),
+            ("update_weight_transfer_mode: broadcast_packed\n", ["--colocate"], "non-colocated weight transfer"),
         ],
     )
     def test_yaml_cannot_bypass_mode_validation(self, tmp_path, body, extra, error):
@@ -4532,6 +4591,72 @@ def _compile_warmup_args(**overrides) -> SimpleNamespace:
         context_parallel_size=1,
     )
     return SimpleNamespace(**{**parser_defaults(), **defaults, **overrides})
+
+
+class TestWeightUpdateCheckOnTrainedLoad:
+    """The engines compare the first weight sync with the HF weights they load, which a trained checkpoint is not."""
+
+    @staticmethod
+    def _trainer(model_id: str | None = None) -> MegatronTrainerConfig:
+        return MegatronTrainerConfig(
+            trainer_id=model_id or "actor", model_id=model_id, role="actor", actor_index=0, overrides={}
+        )
+
+    @staticmethod
+    def _args(load: Path | None, **overrides) -> SimpleNamespace:
+        defaults = dict(
+            check_weight_update_equal=True,
+            requested_load=None if load is None else str(load),
+            ckpt_step=None,
+            lora_rank=0,
+            lora_adapter_path=None,
+            lora_train_only=False,
+            lora_sync_sends_base=True,
+        )
+        return SimpleNamespace(**(defaults | overrides))
+
+    def _check_enabled_after(
+        self, load: Path | None, *, trainers: list[MegatronTrainerConfig], ckpt_step=None
+    ) -> bool:
+        args = self._args(load, ckpt_step=ckpt_step)
+        _disable_weight_update_check_on_trained_load(args, trainers=trainers)
+        return args.check_weight_update_equal
+
+    @pytest.mark.parametrize("tracker", [None, "release"])
+    def test_a_trainer_starting_from_hf_weights_keeps_the_check(self, tmp_path: Path, tracker: str | None):
+        """No checkpoint yet, or a converted HF checkpoint, still loads the weights the engines hold."""
+        if tracker is not None:
+            (tmp_path / "latest_checkpointed_iteration.txt").write_text(tracker)
+
+        assert self._check_enabled_after(tmp_path, trainers=[self._trainer()])
+        assert self._check_enabled_after(None, trainers=[self._trainer()])
+
+    @pytest.mark.parametrize("ckpt_step", [None, 0])
+    def test_a_trainer_loading_a_training_checkpoint_turns_the_check_off(self, tmp_path: Path, ckpt_step):
+        if ckpt_step is None:
+            (tmp_path / "latest_checkpointed_iteration.txt").write_text("1")
+        else:
+            (tmp_path / f"iter_{ckpt_step:07d}").mkdir()
+
+        assert not self._check_enabled_after(tmp_path, trainers=[self._trainer()], ckpt_step=ckpt_step)
+
+    def test_one_resumed_policy_turns_the_check_off_for_the_run(self, tmp_path: Path):
+        """The engines snapshot and scramble at startup, before any trainer restores, so the flag is run-wide."""
+        resumed = tmp_path / "trainers" / "b"
+        resumed.mkdir(parents=True)
+        (resumed / "latest_checkpointed_iteration.txt").write_text("7")
+
+        assert self._check_enabled_after(tmp_path, trainers=[self._trainer("a")])
+        assert not self._check_enabled_after(tmp_path, trainers=[self._trainer("a"), self._trainer("b")])
+
+    def test_a_colocated_lora_sync_stops_resending_the_base_once_the_check_is_off(self, tmp_path: Path):
+        """The check made every sync rewrite the frozen base; without it the engines keep their own copy."""
+        (tmp_path / "latest_checkpointed_iteration.txt").write_text("1")
+        args = self._args(tmp_path, lora_rank=8, colocate=True, offload_rollout=True, lora_base_cpu_backup=True)
+
+        _disable_weight_update_check_on_trained_load(args, trainers=[self._trainer()])
+
+        assert not args.lora_sync_sends_base
 
 
 class TestValidateCompileWarmup:

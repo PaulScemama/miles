@@ -46,10 +46,12 @@ class DataSource(abc.ABC):
 def _load_prompt_tokenizer_and_processor(args):
     tokenizer = load_tokenizer(args.hf_checkpoint, chat_template_path=args.chat_template_path, trust_remote_code=True)
     # In token space Miles never runs the processor: media prompts are measured by their text tokens.
-    # TODO: mark a sample whose expanded prompt exceeds the context as truncated; SGLang rejects it now.
-    processor = (
-        None if args.multimodal_token_space_processing else load_processor(args.hf_checkpoint, trust_remote_code=True)
+    # In SFT rollout (`sft_rollout.generate_rollout`), images are loaded lazily per batch instead of upfront.
+    skip_eager_processor = (
+        args.multimodal_token_space_processing
+        or getattr(args, "rollout_function_path", None) == "miles.rollout.sft_rollout.generate_rollout"
     )
+    processor = None if skip_eager_processor else load_processor(args.hf_checkpoint, trust_remote_code=True)
 
     # TODO move (during the refactor)
     if (d := args.dump_details) is not None:

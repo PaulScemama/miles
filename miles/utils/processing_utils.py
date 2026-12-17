@@ -185,6 +185,32 @@ def _has_vision_content(prompt) -> bool:
     )
 
 
+def _normalize_openai_image_urls(prompt):
+    """Unwrap OpenAI `{"type": "image_url", "image_url": {"url": ...}}` dicts for qwen_vl_utils."""
+    if not isinstance(prompt, list):
+        return prompt
+    if prompt and isinstance(prompt[0], list):
+        return [_normalize_openai_image_urls(conv) for conv in prompt]
+    out = []
+    for msg in prompt:
+        if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+            out.append(msg)
+            continue
+        parts = []
+        for item in msg["content"]:
+            if (
+                isinstance(item, dict)
+                and item.get("type") == "image_url"
+                and isinstance(item.get("image_url"), dict)
+                and "url" in item["image_url"]
+            ):
+                parts.append({**item, "image_url": item["image_url"]["url"]})
+            else:
+                parts.append(item)
+        out.append({**msg, "content": parts})
+    return out
+
+
 def process_vision_info(prompt, processor):
     if hasattr(
         processor, "extract_media"
@@ -206,7 +232,7 @@ def process_vision_info(prompt, processor):
     else:
         logger.info(f"Using default patch size: {DEFAULT_PATCH_SIZE}")
         image_patch_size = DEFAULT_PATCH_SIZE
-    images, videos = qwen_process_vision_info(prompt, image_patch_size=image_patch_size)
+    images, videos = qwen_process_vision_info(_normalize_openai_image_urls(prompt), image_patch_size=image_patch_size)
     multimodal_inputs = {"images": images, "videos": videos}
     return multimodal_inputs
 

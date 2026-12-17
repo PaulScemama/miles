@@ -28,6 +28,8 @@ class ArchAdapter:
     routing_replay: RoutingReplayAdapter | None = None
     # stock HF modeling takes the packed boundaries (FlashAttention-4 needs them); remote code may not
     passes_attention_packing_kwargs: bool = False
+    # Disable AdamW multi-tensor foreach on memory-bound architectures to avoid temporary buffer spikes.
+    optimizer_foreach: bool = True
 
     def resolve_precision(self, base: PrecisionPolicy, args: Namespace) -> PrecisionPolicy:
         """Adjust the backend's default precision policy for this architecture."""
@@ -54,3 +56,7 @@ class ArchAdapter:
     def param_transform(self, name: str, param: torch.Tensor) -> ParamExpand | None:
         """How to rewrite ``param`` for the rollout engine at weight sync, or None to stream it unchanged."""
         return None
+
+    def should_sync_param(self, name: str, param: torch.Tensor) -> bool:
+        """Whether ``param`` should be gathered and pushed to the rollout engine at weight sync."""
+        return True

@@ -49,6 +49,10 @@ def apply_fp32_master(
         sync_dtypes[name] = (
             sync_dtype_resolver(name, checkpoint_dtype) if sync_dtype_resolver is not None else checkpoint_dtype
         )
-    model = model.to(torch.float32)
+    # Keep frozen weights (e.g. Qwen4's 41 GB PLE n-gram table and frozen vision tower) in their
+    # checkpoint dtype; only trainable parameters need fp32 master weights.
+    for param in model.parameters():
+        if param.requires_grad and param.is_floating_point() and param.dtype != torch.float32:
+            param.data = param.data.to(torch.float32)
     model._fsdp_sync_dtypes = sync_dtypes
     return model
