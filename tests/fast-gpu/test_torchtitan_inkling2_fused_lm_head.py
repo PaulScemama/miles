@@ -150,6 +150,9 @@ def test_single_gpu_inkling2_fused_lm_head_matches_materialized(tmp_path, loss_t
 def _fsdp2_asymmetric_worker(
     rank: int, world_size: int, port: int, tmp_dir: str, cpu_offload: bool, gather_once: bool
 ) -> None:
+    # Match TitanTrainer.__init__: checkpoint recompute in backward must stay on the main thread so thread-local
+    # spmd_types mesh context remains active during MoE EP recompute.
+    torch.autograd.set_multithreading_enabled(False)
     os.environ.update(
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
