@@ -36,7 +36,11 @@ class TitanLMHead:
 
 def attach_fused_lm_head(model: torch.nn.Module) -> TitanLMHead:
     """Enable `_skip_lm_head` on `model` and return its `TitanLMHead` adapter."""
-    if not hasattr(model, "project_logits") or not hasattr(model, "_skip_lm_head") or getattr(model, "lm_head", None) is None:
+    if (
+        not hasattr(model, "project_logits")  # config-access-exempt: runtime capability check on nn.Module
+        or not hasattr(model, "_skip_lm_head")  # config-access-exempt: runtime capability check on nn.Module
+        or getattr(model, "lm_head", None) is None  # config-access-exempt: runtime capability check on nn.Module
+    ):
         raise ValueError(
             f"--log-probs-backend fused_lm_head on torchtitan requires a model with lm_head, _skip_lm_head, "
             f"and project_logits; {type(model).__name__} does not implement them"

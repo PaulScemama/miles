@@ -172,7 +172,11 @@ def _fsdp2_asymmetric_worker(
         from miles.utils.distributed_utils import init_gloo_group
 
         init_gloo_group()
-        p_cfg = ParallelismConfig(expert_parallel_degree=world_size)
+        p_cfg = ParallelismConfig(
+            expert_parallel_degree=world_size,
+            fsdp_reshard_after_forward="never" if gather_once else "default",
+            fsdp_defer_gradient_reduction=gather_once,
+        )
         p_ctx = parallelism_context_from_config(p_cfg, output_dir=tmp_dir)
         set_parallel_state(create_titan_parallel_state(p_ctx, is_pp_last_stage=True))
 
@@ -182,7 +186,6 @@ def _fsdp2_asymmetric_worker(
             mixed_precision_param="bfloat16",
             mixed_precision_reduce="float32",
             enable_cpu_offload=cpu_offload,
-            fsdp_reshard_after_forward="never" if gather_once else "default",
         )
 
         # Build two identical FSDP2-wrapped Inkling2Models: materialized ref vs fused_lm_head.
@@ -232,7 +235,10 @@ def _fsdp2_asymmetric_worker(
         )
         args_fused.train_backend = "torchtitan"
 
-        # Forward-only no_grad check with asymmetric tile counts through PackedSlices (must not deadlock!).
+        # Forward-only no_grad check with asymmetric tile counts through PackedSlices (must not deadlock!),
+        # followed by TorchTitan's grouped-forward cleanup (`post_validate_fsdp_for_cuda_graph`).
+        from torchtitan.distributed.fsdp import post_validate_fsdp_for_cuda_graph
+
         with torch.no_grad():
             tok0, rlen0 = mb_specs[0]
             pos0 = torch.arange(tok0.numel(), device=device)
@@ -247,6 +253,10 @@ def _fsdp2_asymmetric_worker(
                 hidden0, with_entropy=True, use_sampling_mask=False
             )
             torch.testing.assert_close(lp_fused["log_probs"][0], lp_ref["log_probs"][0], rtol=1e-4, atol=1e-4)
+        post_validate_fsdp_for_cuda_graph([m_ref, m_fused])
+        for mod in m_fused.modules():
+            if isinstance(mod, FSDPModule):
+                assert not mod._get_fsdp_state()._modules_to_run_forward
 
         # 2-microbatch training forward+backward with asymmetric tile counts + 0-row rank.
         m_ref.zero_grad(set_to_none=True)
@@ -255,6 +265,7 @@ def _fsdp2_asymmetric_worker(
             is_last = mb_idx == len(mb_specs) - 1
             if gather_once:
                 for root in (m_ref, m_fused):
+                    root.set_is_last_backward(is_last)
                     root.set_reshard_after_backward(is_last)
                     root.set_requires_gradient_sync(is_last)
             pos = torch.arange(tok.numel(), device=device)

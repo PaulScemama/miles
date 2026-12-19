@@ -10,6 +10,7 @@ from torch.distributed.pipelining.schedules import PipelineScheduleSingle
 from torchtitan.config import TORCH_DTYPE_MAP, Configurable
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import ParallelismContext
+from torchtitan.distributed.fsdp import post_validate_fsdp_for_cuda_graph
 from torchtitan.models.base import BaseModel
 from torchtitan.training_engine import TrainingEngine
 
@@ -285,7 +286,11 @@ class TitanTrainer(Configurable):
             root.set_requires_gradient_sync(is_last_microbatch)
 
     def _reshard_kept_params(self) -> None:
-        # params a forward-only pass left gathered (fsdp_reshard_after_forward="never") are freed once at its end
+        # params a forward-only pass left gathered (fsdp_reshard_after_forward="never") are freed once at its end;
+        # when fused_lm_head calls lm_head outside root.forward, [norm, lm_head] also has norm pending until cleared
+        if self.config.fused_lm_head:
+            post_validate_fsdp_for_cuda_graph(self.model_parts)
+            return
         if self.config.parallelism.fsdp_reshard_after_forward != "never":
             return
         for module in self.model_parts[0].modules():

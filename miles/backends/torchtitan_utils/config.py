@@ -629,7 +629,7 @@ def build_trainer_config(
         compile_backend=compile_backend,
         row_norm_projection=args.backend.titan_row_norm_projection,
         true_on_policy=args.true_on_policy_mode,
-        fused_lm_head=getattr(args, "log_probs_backend", "torch") == "fused_lm_head",
+        fused_lm_head=args.log_probs_backend == "fused_lm_head",
         output_dir=os.path.join(
             args.backend.save or tempfile.mkdtemp(prefix="miles-torchtitan-"), "torchtitan", dump_subdir
         ),

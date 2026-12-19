@@ -184,7 +184,7 @@ def _validate_platform_args(args) -> None:
             raise ValueError("--log-probs-backend fused_lm_head on torchtitan requires --tensor-model-parallel-size 1")
         if args.pipeline_model_parallel_size > 1:
             raise ValueError("--log-probs-backend fused_lm_head on torchtitan requires --pipeline-model-parallel-size 1")
-        if getattr(args, "recompute_loss_function", False):
+        if args.recompute_loss_function:
             raise ValueError(
                 "--log-probs-backend fused_lm_head on torchtitan already checkpoints each tile; "
                 "drop --recompute-loss-function"

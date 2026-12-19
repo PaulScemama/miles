@@ -348,7 +348,7 @@ def policy_loss_function(
 
     # make sure the gradient could backprop correctly; fp32 sum avoids fp16 inf -> nan
     if log_probs.numel() == 0:
-        loss += 0 * logits.sum(dtype=torch.float32)
+        loss += 0 * logits.sum(dtype=torch.float32) + 0 * log_probs.sum(dtype=torch.float32)
 
     train_rollout_logprob_abs_diff = None
     train_rollout_kl = None
@@ -512,7 +512,7 @@ def sft_loss_function(
 
     # make sure the gradient could backprop correctly; fp32 sum avoids fp16 inf -> nan
     if log_probs.numel() == 0:
-        loss += 0 * logits.sum(dtype=torch.float32)
+        loss += 0 * logits.sum(dtype=torch.float32) + 0 * log_probs.sum(dtype=torch.float32)
 
     return (
         loss,
