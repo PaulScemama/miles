@@ -76,41 +76,35 @@ def test_single_gpu_inkling2_fused_lm_head_matches_materialized(tmp_path, loss_t
     response_len = 53  # uneven vs tile_rows=17
 
     args_ref = make_args(
-        train_backend="torchtitan",
         loss_type=loss_type,
         log_probs_backend="fused",
         entropy_coef=entropy_coef,
         rollout_temperature=1.0,
     )
+    args_ref.train_backend = "torchtitan"
     args_fused = make_args(
-        train_backend="torchtitan",
         loss_type=loss_type,
         log_probs_backend="fused_lm_head",
         log_probs_chunk_size=17,
         entropy_coef=entropy_coef,
         rollout_temperature=1.0,
     )
+    args_fused.train_backend = "torchtitan"
 
-    # 1. Forward-only no_grad log-probs + entropy parity.
+    # 1. Forward-only no_grad log-probs + entropy parity through `PackedSlices.forward_log_probs`
+    #    (the exact path `TorchNativeTrainRayActor._log_probs` and `ref_runner` call).
+    from miles.backends.training_utils.loss.hub.response_layout import PackedSlices
+
     with torch.no_grad():
         logits_ref = m_ref(tokens, positions).unsqueeze(0)
         hidden_fused = m_fused(tokens, positions).unsqueeze(0)
-        out_ref = get_log_probs_and_entropy(
-            logits_ref,
-            args=args_ref,
-            unconcat_tokens=[tokens],
-            total_lengths=[96],
-            response_lengths=[response_len],
-            with_entropy=True,
+        b_fwd_ref = _make_packed_batch(tokens, response_len, include_ppo=False)
+        b_fwd_fused = {**_make_packed_batch(tokens, response_len, include_ppo=False), "lm_head": lm_head}
+        out_ref = PackedSlices.build(args_ref, b_fwd_ref, logits_ref).forward_log_probs(
+            logits_ref, with_entropy=True, use_sampling_mask=False
         )
-        out_fused = get_log_probs_and_entropy(
-            hidden_fused,
-            args=args_fused,
-            unconcat_tokens=[tokens],
-            total_lengths=[96],
-            response_lengths=[response_len],
-            with_entropy=True,
-            lm_head=lm_head,
+        out_fused = PackedSlices.build(args_fused, b_fwd_fused, hidden_fused).forward_log_probs(
+            hidden_fused, with_entropy=True, use_sampling_mask=False
         )
     torch.testing.assert_close(out_fused["log_probs"][0], out_ref["log_probs"][0], rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(out_fused["entropy"][0], out_ref["entropy"][0], rtol=1e-4, atol=2e-4)
@@ -164,13 +158,16 @@ def _fsdp2_asymmetric_worker(rank: int, world_size: int, port: int, tmp_dir: str
     try:
         from torchtitan.config import TrainingConfig
         from torchtitan.config.parallelism import ParallelismConfig
-        from torchtitan.distributed import ParallelismContext
 
-        from miles.backends.torchtitan_utils.parallel import create_titan_parallel_state
+        from miles.backends.torchtitan_utils.parallel import (
+            create_titan_parallel_state,
+            parallelism_context_from_config,
+        )
+        from miles.backends.training_utils.loss.hub.response_layout import PackedSlices
         from miles.backends.training_utils.parallel import set_parallel_state
 
         p_cfg = ParallelismConfig(expert_parallel_degree=world_size)
-        p_ctx = ParallelismContext(p_cfg, world_size=world_size)
+        p_ctx = parallelism_context_from_config(p_cfg, output_dir=tmp_dir)
         set_parallel_state(create_titan_parallel_state(p_ctx, is_pp_last_stage=True))
 
         t_cfg = TrainingConfig(
@@ -211,41 +208,34 @@ def _fsdp2_asymmetric_worker(rank: int, world_size: int, port: int, tmp_dir: str
         ]
 
         args_ref = make_args(
-            train_backend="torchtitan",
             loss_type="policy_loss",
             log_probs_backend="fused",
             entropy_coef=0.01,
             rollout_temperature=1.0,
         )
+        args_ref.train_backend = "torchtitan"
         args_fused = make_args(
-            train_backend="torchtitan",
             loss_type="policy_loss",
             log_probs_backend="fused_lm_head",
             log_probs_chunk_size=16,
             entropy_coef=0.01,
             rollout_temperature=1.0,
         )
+        args_fused.train_backend = "torchtitan"
 
-        # Forward-only no_grad check with asymmetric tile counts (must not deadlock!).
+        # Forward-only no_grad check with asymmetric tile counts through PackedSlices (must not deadlock!).
         with torch.no_grad():
             tok0, rlen0 = mb_specs[0]
             pos0 = torch.arange(tok0.numel(), device=device)
-            lp_ref = get_log_probs_and_entropy(
-                m_ref(tok0, pos0).unsqueeze(0),
-                args=args_ref,
-                unconcat_tokens=[tok0],
-                total_lengths=[tok0.numel()],
-                response_lengths=[rlen0],
-                with_entropy=True,
+            logits0 = m_ref(tok0, pos0).unsqueeze(0)
+            hidden0 = m_fused(tok0, pos0).unsqueeze(0)
+            bf_ref = _make_packed_batch(tok0, rlen0, include_ppo=False)
+            bf_fused = {**_make_packed_batch(tok0, rlen0, include_ppo=False), "lm_head": lm_head}
+            lp_ref = PackedSlices.build(args_ref, bf_ref, logits0).forward_log_probs(
+                logits0, with_entropy=True, use_sampling_mask=False
             )
-            lp_fused = get_log_probs_and_entropy(
-                m_fused(tok0, pos0).unsqueeze(0),
-                args=args_fused,
-                unconcat_tokens=[tok0],
-                total_lengths=[tok0.numel()],
-                response_lengths=[rlen0],
-                with_entropy=True,
-                lm_head=lm_head,
+            lp_fused = PackedSlices.build(args_fused, bf_fused, hidden0).forward_log_probs(
+                hidden0, with_entropy=True, use_sampling_mask=False
             )
             torch.testing.assert_close(lp_fused["log_probs"][0], lp_ref["log_probs"][0], rtol=1e-4, atol=1e-4)
 

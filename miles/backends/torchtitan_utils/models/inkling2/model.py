@@ -9,7 +9,7 @@ from torch import nn
 from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, OffloadPolicy, fully_shard
 from torch.distributed.tensor import DTensor
 from torch.utils.checkpoint import checkpoint
-from torchtitan.config import TORCH_DTYPE_MAP, TrainingConfig
+from torchtitan.config import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.fsdp import get_fsdp_reshard_after_forward_policy, resolve_fsdp_mesh
@@ -96,7 +96,7 @@ class _Softcap(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, cap: float) -> torch.Tensor:
-        t = torch.tanh(x * (1.0 / cap))
+        t = torch.tanh(x / cap)
         ctx.save_for_backward(t)
         return t * cap
 
@@ -104,7 +104,7 @@ class _Softcap(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         (t,) = ctx.saved_tensors
         # d/dx [cap * tanh(x / cap)] = 1 - tanh^2(x / cap); `cap` cancels.
-        return grad_out * (1.0 - t * t), None
+        return torch.ops.aten.tanh_backward(grad_out, t), None
 
 
 class Fp32OutLinear(Module):
@@ -323,21 +323,6 @@ class Inkling2Model(Decoder):
                 offload_policy=offload_policy,
                 reshard_after_forward=reshard_after_forward,
             )
-        # Wrap `lm_head` as its own FSDPModule so `--log-probs-backend fused_lm_head` can unshard it once per
-        # microbatch around all tiles (deadlock-free even when DP ranks have different tile counts).
-        lm_head_policy = MixedPrecisionPolicy(
-            param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
-            reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
-            cast_forward_inputs=False,
-        )
-        fully_shard(
-            self.lm_head,
-            mesh=dp_mesh,
-            dp_mesh_dims=dp_mesh_dims,
-            mp_policy=lm_head_policy,
-            offload_policy=offload_policy,
-            reshard_after_forward=reshard_after_forward,
-        )
         super()._apply_fsdp(parallelism_context=parallelism_context, training=training, parallelism=parallelism)
 
     @torch.no_grad()

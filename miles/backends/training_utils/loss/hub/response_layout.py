@@ -62,6 +62,7 @@ _PADDED_ROWS_REQUIREMENTS: dict[str, Callable[[Namespace], bool]] = {
 # features whose code reads per-sample tensors, or that PaddedRows does not score
 _UNSUPPORTED_FEATURES: dict[str, Callable[[Namespace], bool]] = {
     "--log-probs-backend fused": lambda args: args.log_probs_backend == "fused",
+    "--log-probs-backend fused_lm_head": lambda args: args.log_probs_backend == "fused_lm_head",
     "--allgather-cp": lambda args: args.allgather_cp,
     "--use-sampling-support-replay": lambda args: args.use_sampling_support_replay,
     "--use-opsm": lambda args: args.use_opsm,
@@ -324,6 +325,7 @@ class PackedSlices:
             with_entropy=with_entropy,
             max_seq_lens=self.batch.get("max_seq_lens"),
             rollout_sampling_mask=get_rollout_sampling_masks(self.batch) if use_sampling_mask else None,
+            lm_head=self.batch.get("lm_head"),
         )
 
     def _sampling_masks(self):

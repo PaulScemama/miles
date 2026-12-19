@@ -180,8 +180,15 @@ def _validate_platform_args(args) -> None:
                 f"--log-probs-backend fused_lm_head on torchtitan is supported for --titan-model-name inkling2 only, "
                 f"got {args.titan_model_name!r}"
             )
+        if args.tensor_model_parallel_size > 1:
+            raise ValueError("--log-probs-backend fused_lm_head on torchtitan requires --tensor-model-parallel-size 1")
         if args.pipeline_model_parallel_size > 1:
             raise ValueError("--log-probs-backend fused_lm_head on torchtitan requires --pipeline-model-parallel-size 1")
+        if getattr(args, "recompute_loss_function", False):
+            raise ValueError(
+                "--log-probs-backend fused_lm_head on torchtitan already checkpoints each tile; "
+                "drop --recompute-loss-function"
+            )
         if is_lora_enabled(args):
             raise ValueError("--log-probs-backend fused_lm_head on torchtitan does not support LoRA yet")
     if args.tensor_model_parallel_size != 1 and not platform.tensor_parallel:
