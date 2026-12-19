@@ -169,10 +169,21 @@ def _validate_platform_args(args) -> None:
             f"{flag}: multimodal training is not supported on {platform.device_type} yet; the trainer "
             "builds the language model alone there"
         )
-    if args.log_probs_backend == "fused" and not platform.triton_kernels:
+    if args.log_probs_backend in ("fused", "fused_lm_head") and not platform.triton_kernels:
         raise ValueError(
-            f"--log-probs-backend fused is a Triton kernel; on {platform.device_type} use --log-probs-backend torch"
+            f"--log-probs-backend {args.log_probs_backend} is a Triton kernel; "
+            f"on {platform.device_type} use --log-probs-backend torch"
         )
+    if args.log_probs_backend == "fused_lm_head":
+        if args.titan_model_name != "inkling2":
+            raise ValueError(
+                f"--log-probs-backend fused_lm_head on torchtitan is supported for --titan-model-name inkling2 only, "
+                f"got {args.titan_model_name!r}"
+            )
+        if args.pipeline_model_parallel_size > 1:
+            raise ValueError("--log-probs-backend fused_lm_head on torchtitan requires --pipeline-model-parallel-size 1")
+        if is_lora_enabled(args):
+            raise ValueError("--log-probs-backend fused_lm_head on torchtitan does not support LoRA yet")
     if args.tensor_model_parallel_size != 1 and not platform.tensor_parallel:
         raise NotImplementedError(
             f"--tensor-model-parallel-size {args.tensor_model_parallel_size} is not supported on "

@@ -1,4 +1,5 @@
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -8,7 +9,7 @@ from torch import nn
 from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, OffloadPolicy, fully_shard
 from torch.distributed.tensor import DTensor
 from torch.utils.checkpoint import checkpoint
-from torchtitan.config import TrainingConfig
+from torchtitan.config import TORCH_DTYPE_MAP, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.fsdp import get_fsdp_reshard_after_forward_policy, resolve_fsdp_mesh
@@ -86,6 +87,26 @@ class _Fp32OutMatmul(torch.autograd.Function):
         return grad_x, grad_w
 
 
+class _Softcap(torch.autograd.Function):
+    """``cap * tanh(x / cap)`` saving only ``tanh(x / cap)`` for backward (1 buffer instead of 2).
+
+    Returning ``t * cap`` as a fresh tensor keeps ``t`` untouched when ``fused_log_probs_and_entropy``
+    overwrites the logits tensor in place during backward.
+    """
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, cap: float) -> torch.Tensor:
+        t = torch.tanh(x * (1.0 / cap))
+        ctx.save_for_backward(t)
+        return t * cap
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (t,) = ctx.saved_tensors
+        # d/dx [cap * tanh(x / cap)] = 1 - tanh^2(x / cap); `cap` cancels.
+        return grad_out * (1.0 - t * t), None
+
+
 class Fp32OutLinear(Module):
     """bf16 GEMM with an fp32 output, as the checkpoint's unembedding requests."""
 
@@ -101,7 +122,9 @@ class Fp32OutLinear(Module):
     def reset_parameters(self) -> None:
         nn.init.normal_(self.weight, std=self.weight.shape[1] ** -0.5)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, _tile_runner: Callable[[], Any] | None = None) -> Any:
+        if _tile_runner is not None:
+            return _tile_runner()
         return _Fp32OutMatmul.apply(x.reshape(-1, x.shape[-1]), self.weight.to(x.dtype)).view(*x.shape[:-1], -1)
 
 
@@ -300,6 +323,21 @@ class Inkling2Model(Decoder):
                 offload_policy=offload_policy,
                 reshard_after_forward=reshard_after_forward,
             )
+        # Wrap `lm_head` as its own FSDPModule so `--log-probs-backend fused_lm_head` can unshard it once per
+        # microbatch around all tiles (deadlock-free even when DP ranks have different tile counts).
+        lm_head_policy = MixedPrecisionPolicy(
+            param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
+            reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
+            cast_forward_inputs=False,
+        )
+        fully_shard(
+            self.lm_head,
+            mesh=dp_mesh,
+            dp_mesh_dims=dp_mesh_dims,
+            mp_policy=lm_head_policy,
+            offload_policy=offload_policy,
+            reshard_after_forward=reshard_after_forward,
+        )
         super()._apply_fsdp(parallelism_context=parallelism_context, training=training, parallelism=parallelism)
 
     @torch.no_grad()
@@ -375,7 +413,17 @@ class Inkling2Model(Decoder):
             return hidden
         logits = self.lm_head(hidden)[..., : self.unpadded_vocab_size]
         cap = self.final_logit_softcapping
-        return cap * torch.tanh(logits / cap) if cap else logits
+        return _Softcap.apply(logits, cap) if cap else logits
+
+    def project_logits(self, hidden_rows: torch.Tensor) -> torch.Tensor:
+        """Project `[n, D]` hidden rows to unpadded, softcapped FP32 `[n, V]` logits using already-unsharded
+        `lm_head.weight` (called inside `self.lm_head(..., _tile_runner=...)` under `fused_lm_head`)."""
+        w = self.lm_head.weight
+        logits = _Fp32OutMatmul.apply(hidden_rows.reshape(-1, hidden_rows.shape[-1]), w.to(hidden_rows.dtype))[
+            ..., : self.unpadded_vocab_size
+        ]
+        cap = self.final_logit_softcapping
+        return _Softcap.apply(logits, cap) if cap else logits.contiguous()
 
     def _embed_tokens(
         self,

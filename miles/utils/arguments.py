@@ -948,9 +948,10 @@ def validate_log_probs_backend_args(args) -> None:
 
 def _validate_fused_lm_head_args(args) -> None:
     """The model returns the output layer's input, so only losses that score target tokens can read it."""
-    if args.train_backend != "megatron":
+    if args.train_backend not in ("megatron", "torchtitan"):
         raise ValueError(
-            "--log-probs-backend fused_lm_head needs --train-backend megatron (GPTModel's output_processor)"
+            "--log-probs-backend fused_lm_head needs --train-backend megatron or torchtitan, "
+            f"got {args.train_backend}"
         )
     if args.loss_type not in ("policy_loss", "sft_loss"):
         raise ValueError(
@@ -959,20 +960,21 @@ def _validate_fused_lm_head_args(args) -> None:
     # the raw flag: args.multi_lora is derived from it later, in validate_lora_args
     if args.multi_lora_n_adapters > 0:
         raise ValueError("--log-probs-backend fused_lm_head does not support multi-LoRA (--multi-lora-n-adapters)")
-    # Megatron runs the combined 1F1B schedule only with this overlap, and that schedule takes no output_processor
-    if args.overlap_moe_expert_parallel_comm:
-        raise ValueError(
-            "--log-probs-backend fused_lm_head does not support --overlap-moe-expert-parallel-comm (combined 1F1B)"
-        )
-    # Megatron stashes the output layer's input on each call; the tiles' checkpoint replay stashes it twice per gradient
-    if args.defer_embedding_wgrad_compute:
-        raise ValueError("--log-probs-backend fused_lm_head does not support --defer-embedding-wgrad-compute")
-    # Megatron computes the MTP loss inside GPTModel's postprocess, before the output_processor runs
-    if args.enable_mtp_training:
-        logger.warning(
-            "--log-probs-backend fused_lm_head does not cover the MTP heads: with --enable-mtp-training each MTP "
-            "layer's loss still materializes its fp32 logits, [tokens x vocab/TP] per layer"
-        )
+    if args.train_backend == "megatron":
+        # Megatron runs the combined 1F1B schedule only with this overlap, and that schedule takes no output_processor
+        if args.overlap_moe_expert_parallel_comm:
+            raise ValueError(
+                "--log-probs-backend fused_lm_head does not support --overlap-moe-expert-parallel-comm (combined 1F1B)"
+            )
+        # Megatron stashes the output layer's input on each call; the tiles' checkpoint replay stashes it twice per gradient
+        if args.defer_embedding_wgrad_compute:
+            raise ValueError("--log-probs-backend fused_lm_head does not support --defer-embedding-wgrad-compute")
+        # Megatron computes the MTP loss inside GPTModel's postprocess, before the output_processor runs
+        if args.enable_mtp_training:
+            logger.warning(
+                "--log-probs-backend fused_lm_head does not cover the MTP heads: with --enable-mtp-training each MTP "
+                "layer's loss still materializes its fp32 logits, [tokens x vocab/TP] per layer"
+            )
 
 
 def _validate_fused_lm_head_lora_targets(args) -> None:

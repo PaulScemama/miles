@@ -476,14 +476,20 @@ def _fused_log_probs_and_entropy(
         entropy_requires_grad=entropy_requires_grad,
     )
     if lm_head is not None:
-        log_probs, entropy = fused_lm_head_log_probs_and_entropy(
-            flat_output,
-            lm_head.project,
-            rows,
-            all_targets,
-            tile_rows=args.log_probs_chunk_size if args.log_probs_chunk_size > 0 else DEFAULT_LM_HEAD_TILE_ROWS,
-            **common,
-        )
+        tile_rows = args.log_probs_chunk_size if args.log_probs_chunk_size > 0 else DEFAULT_LM_HEAD_TILE_ROWS
+
+        def _compute_tiled():
+            return fused_lm_head_log_probs_and_entropy(
+                flat_output,
+                lm_head.project,
+                rows,
+                all_targets,
+                tile_rows=tile_rows,
+                **common,
+            )
+
+        run_tiled = getattr(lm_head, "run_tiled", None)  # config-access-exempt: optional FSDP single-unshard hook
+        log_probs, entropy = run_tiled(flat_output, _compute_tiled) if run_tiled is not None else _compute_tiled()
     else:
         log_probs, entropy = fused_log_probs_and_entropy(
             flat_output,

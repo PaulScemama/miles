@@ -15,6 +15,7 @@ from torchtitan.training_engine import TrainingEngine
 
 from miles import platforms
 from miles.backends.torchtitan_utils import routing_replay
+from miles.backends.torchtitan_utils.lm_head import attach_fused_lm_head
 from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 
 _FLEX_BLOCK = 128
@@ -78,6 +79,8 @@ class TitanTrainer(Configurable):
         row_norm_projection: bool = False
         # --true-on-policy-mode: the forward runs the rollout engine's batch-invariant ops (true_on_policy.py)
         true_on_policy: bool = False
+        # --log-probs-backend fused_lm_head: model returns hidden states and loss projects tiles through lm_head
+        fused_lm_head: bool = False
 
         def __post_init__(self) -> None:
             TrainingEngine.Config.__post_init__(self)
@@ -121,6 +124,8 @@ class TitanTrainer(Configurable):
         self.optimizers = self.engine.optim.optimizers
         self.device = self.engine.device
         self.loss_fn = self.engine.loss_fn
+        if config.fused_lm_head and self.has_last_stage():
+            self.loss_fn.set_lm_head(attach_fused_lm_head(self.model_parts[-1]))
         if platforms.current_platform.trains_multimodal_encoders:
             dtype = TORCH_DTYPE_MAP[config.training.mixed_precision_param]
             for part in self.model_parts:
