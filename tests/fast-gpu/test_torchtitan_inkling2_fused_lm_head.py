@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import faulthandler
 import os
+from datetime import timedelta
 from pathlib import Path
 import tempfile
 
@@ -149,6 +151,7 @@ def test_single_gpu_inkling2_fused_lm_head_matches_materialized(tmp_path, loss_t
 def _fsdp2_asymmetric_worker(
     rank: int, world_size: int, port: int, tmp_dir: str, cpu_offload: bool, gather_once: bool
 ) -> None:
+    faulthandler.dump_traceback_later(60, exit=True)
     os.environ.update(
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
@@ -158,10 +161,12 @@ def _fsdp2_asymmetric_worker(
     )
     torch.cuda.set_device(rank)
     backend = "cpu:gloo,cuda:nccl" if cpu_offload else "nccl"
-    dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
+    dist.init_process_group(backend=backend, rank=rank, world_size=world_size, timeout=timedelta(seconds=45))
     try:
+        import spmd_types as spmd
         from torchtitan.config import TrainingConfig
         from torchtitan.config.parallelism import ParallelismConfig
+        from torchtitan.distributed.fsdp import post_validate_fsdp_for_cuda_graph
 
         from miles.backends.torchtitan_utils.parallel import (
             create_titan_parallel_state,
@@ -179,6 +184,7 @@ def _fsdp2_asymmetric_worker(
         )
         p_ctx = parallelism_context_from_config(p_cfg, output_dir=tmp_dir)
         set_parallel_state(create_titan_parallel_state(p_ctx, is_pp_last_stage=True))
+        print(f"[r{rank}] parallel state ready (cpu_offload={cpu_offload}, gather_once={gather_once})", flush=True)
 
         t_cfg = TrainingConfig(
             max_context_length=256,
@@ -189,6 +195,7 @@ def _fsdp2_asymmetric_worker(
         )
 
         # Build two identical FSDP2-wrapped Inkling2Models: materialized ref vs fused_lm_head.
+        device = torch.device(f"cuda:{rank}")
         torch.manual_seed(99)
         cfg = model_config(Path(tmp_dir) / f"r{rank}")
         m_ref = cfg.build()
@@ -197,20 +204,24 @@ def _fsdp2_asymmetric_worker(
             for p in m_ref.parameters():
                 p.normal_(std=0.05)
         m_fused.load_state_dict(m_ref.state_dict(), strict=True)
+        if not cpu_offload:
+            m_ref.to(device)
+            m_fused.to(device)
 
-        for m in (m_ref, m_fused):
-            m._parallelize(p_ctx)
-            m._apply_fsdp(parallelism_context=p_ctx, training=t_cfg, parallelism=p_cfg)
-            for mod in m.modules():
-                if isinstance(mod, FSDPModule):
-                    mod.set_force_sum_reduction_for_comms(True)
+        with p_ctx.activate_spmd():
+            for m in (m_ref, m_fused):
+                m._parallelize(p_ctx)
+                m._apply_fsdp(parallelism_context=p_ctx, training=t_cfg, parallelism=p_cfg)
+                for mod in m.modules():
+                    if isinstance(mod, FSDPModule):
+                        mod.set_force_sum_reduction_for_comms(True)
 
         lm_head = attach_fused_lm_head(m_fused)
+        print(f"[r{rank}] fsdp models ready", flush=True)
 
         # Deliberately ASYMMETRIC tile counts across ranks:
         #   Microbatch 0: rank 0 scores 55 rows (4 tiles of 16), rank 1 scores 11 rows (1 tile of 16).
         #   Microbatch 1: rank 0 scores 37 rows (3 tiles of 16), rank 1 scores 0 rows (empty tile!).
-        device = torch.device(f"cuda:{rank}")
         g = torch.Generator(device=device).manual_seed(100 + rank)
         mb_specs = [
             (torch.randint(0, TEXT_CONFIG["unpadded_vocab_size"], (80,), device=device, generator=g), 55 if rank == 0 else 11),
@@ -235,60 +246,64 @@ def _fsdp2_asymmetric_worker(
         )
         args_fused.train_backend = "torchtitan"
 
-        # Forward-only no_grad check with asymmetric tile counts through PackedSlices (must not deadlock!),
-        # followed by TorchTitan's grouped-forward cleanup (`post_validate_fsdp_for_cuda_graph`).
-        from torchtitan.distributed.fsdp import post_validate_fsdp_for_cuda_graph
+        with p_ctx.activate_spmd():
+            # Forward-only no_grad check with asymmetric tile counts through PackedSlices (must not deadlock!),
+            # followed by TorchTitan's grouped-forward cleanup (`post_validate_fsdp_for_cuda_graph`).
+            with torch.no_grad():
+                tok0, rlen0 = mb_specs[0]
+                pos0 = torch.arange(tok0.numel(), device=device)
+                logits0 = m_ref(tok0, pos0).unsqueeze(0)
+                hidden0 = m_fused(tok0, pos0).unsqueeze(0)
+                bf_ref = _make_packed_batch(tok0, rlen0, include_ppo=False)
+                bf_fused = {**_make_packed_batch(tok0, rlen0, include_ppo=False), "lm_head": lm_head}
+                lp_ref = PackedSlices.build(args_ref, bf_ref, logits0).forward_log_probs(
+                    logits0, with_entropy=True, use_sampling_mask=False
+                )
+                lp_fused = PackedSlices.build(args_fused, bf_fused, hidden0).forward_log_probs(
+                    hidden0, with_entropy=True, use_sampling_mask=False
+                )
+                torch.testing.assert_close(lp_fused["log_probs"][0], lp_ref["log_probs"][0], rtol=1e-4, atol=1e-4)
+            post_validate_fsdp_for_cuda_graph([m_ref, m_fused])
+            for mod in m_fused.modules():
+                if isinstance(mod, FSDPModule):
+                    assert not mod._get_fsdp_state()._modules_to_run_forward
+            print(f"[r{rank}] forward-only passed", flush=True)
 
-        with torch.no_grad():
-            tok0, rlen0 = mb_specs[0]
-            pos0 = torch.arange(tok0.numel(), device=device)
-            logits0 = m_ref(tok0, pos0).unsqueeze(0)
-            hidden0 = m_fused(tok0, pos0).unsqueeze(0)
-            bf_ref = _make_packed_batch(tok0, rlen0, include_ppo=False)
-            bf_fused = {**_make_packed_batch(tok0, rlen0, include_ppo=False), "lm_head": lm_head}
-            lp_ref = PackedSlices.build(args_ref, bf_ref, logits0).forward_log_probs(
-                logits0, with_entropy=True, use_sampling_mask=False
-            )
-            lp_fused = PackedSlices.build(args_fused, bf_fused, hidden0).forward_log_probs(
-                hidden0, with_entropy=True, use_sampling_mask=False
-            )
-            torch.testing.assert_close(lp_fused["log_probs"][0], lp_ref["log_probs"][0], rtol=1e-4, atol=1e-4)
-        post_validate_fsdp_for_cuda_graph([m_ref, m_fused])
-        for mod in m_fused.modules():
-            if isinstance(mod, FSDPModule):
-                assert not mod._get_fsdp_state()._modules_to_run_forward
+            # 2-microbatch training forward+backward with asymmetric tile counts + 0-row rank.
+            m_ref.zero_grad(set_to_none=True)
+            m_fused.zero_grad(set_to_none=True)
+            for mb_idx, (tok, rlen) in enumerate(mb_specs):
+                is_last = mb_idx == len(mb_specs) - 1
+                if gather_once:
+                    for root in (m_ref, m_fused):
+                        root.set_is_last_backward(is_last)
+                        root.set_reshard_after_backward(is_last)
+                        root.set_requires_gradient_sync(is_last)
+                pos = torch.arange(tok.numel(), device=device)
+                b_ref = _make_packed_batch(tok, rlen, include_ppo=True)
+                b_fused = {**_make_packed_batch(tok, rlen, include_ppo=True), "lm_head": lm_head}
 
-        # 2-microbatch training forward+backward with asymmetric tile counts + 0-row rank.
-        m_ref.zero_grad(set_to_none=True)
-        m_fused.zero_grad(set_to_none=True)
-        for mb_idx, (tok, rlen) in enumerate(mb_specs):
-            is_last = mb_idx == len(mb_specs) - 1
-            if gather_once:
-                for root in (m_ref, m_fused):
-                    root.set_is_last_backward(is_last)
-                    root.set_reshard_after_backward(is_last)
-                    root.set_requires_gradient_sync(is_last)
-            pos = torch.arange(tok.numel(), device=device)
-            b_ref = _make_packed_batch(tok, rlen, include_ppo=True)
-            b_fused = {**_make_packed_batch(tok, rlen, include_ppo=True), "lm_head": lm_head}
+                l_ref, _, _ = loss_function(
+                    args=args_ref,
+                    batch=b_ref,
+                    num_microbatches=2,
+                    logits=m_ref(tok, pos).unsqueeze(0),
+                    apply_megatron_loss_scaling=False,
+                )
+                with spmd.no_typecheck():
+                    l_ref.backward()
+                print(f"[r{rank}] mb {mb_idx} ref backward passed", flush=True)
 
-            l_ref, _, _ = loss_function(
-                args=args_ref,
-                batch=b_ref,
-                num_microbatches=2,
-                logits=m_ref(tok, pos).unsqueeze(0),
-                apply_megatron_loss_scaling=False,
-            )
-            l_ref.backward()
-
-            l_fused, _, _ = loss_function(
-                args=args_fused,
-                batch=b_fused,
-                num_microbatches=2,
-                logits=m_fused(tok, pos).unsqueeze(0),
-                apply_megatron_loss_scaling=False,
-            )
-            l_fused.backward()
+                l_fused, _, _ = loss_function(
+                    args=args_fused,
+                    batch=b_fused,
+                    num_microbatches=2,
+                    logits=m_fused(tok, pos).unsqueeze(0),
+                    apply_megatron_loss_scaling=False,
+                )
+                with spmd.no_typecheck():
+                    l_fused.backward()
+                print(f"[r{rank}] mb {mb_idx} fused backward passed", flush=True)
 
         for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_fused.named_parameters(), strict=True):
             assert n1 == n2
@@ -297,7 +312,9 @@ def _fsdp2_asymmetric_worker(
             assert (g1 is None) == (g2 is None), f"rank {rank} grad presence mismatch on {n1}"
             if g1 is not None:
                 torch.testing.assert_close(g2.float(), g1.float(), rtol=3e-2, atol=3e-2, msg=f"rank {rank} grad mismatch on {n1}")
+        print(f"[r{rank}] grad parity passed", flush=True)
     finally:
+        faulthandler.cancel_dump_traceback_later()
         dist.destroy_process_group()
 
 
