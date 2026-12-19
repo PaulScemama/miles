@@ -160,14 +160,25 @@ def _fsdp2_asymmetric_worker(
         WORLD_SIZE=str(world_size),
     )
     torch.cuda.set_device(rank)
+    device = torch.device(f"cuda:{rank}")
     backend = "cpu:gloo,cuda:nccl" if cpu_offload else "nccl"
-    dist.init_process_group(backend=backend, rank=rank, world_size=world_size, timeout=timedelta(seconds=45))
+    dist.init_process_group(
+        backend=backend,
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=45),
+        device_id=device if not cpu_offload else None,
+    )
     try:
+        from argparse import Namespace
+
         import spmd_types as spmd
         from torchtitan.config import TrainingConfig
         from torchtitan.config.parallelism import ParallelismConfig
         from torchtitan.distributed.fsdp import post_validate_fsdp_for_cuda_graph
+        from tests.fast.backends.inkling2_tiny import write_checkpoint_config
 
+        from miles.backends.torchtitan_utils.config import build_model_config
         from miles.backends.torchtitan_utils.parallel import (
             create_titan_parallel_state,
             parallelism_context_from_config,
@@ -195,9 +206,13 @@ def _fsdp2_asymmetric_worker(
         )
 
         # Build two identical FSDP2-wrapped Inkling2Models: materialized ref vs fused_lm_head.
-        device = torch.device(f"cuda:{rank}")
         torch.manual_seed(99)
-        cfg = model_config(Path(tmp_dir) / f"r{rank}")
+        ckpt_dir = write_checkpoint_config(Path(tmp_dir) / f"r{rank}")
+        cfg = build_model_config(
+            Namespace(backend=Namespace(titan_model_name="inkling2", titan_model_flavor="tiny", seq_length=256)),
+            parallelism=p_cfg,
+            hf_assets_path=ckpt_dir,
+        )
         m_ref = cfg.build()
         m_fused = cfg.build()
         with torch.no_grad():
@@ -217,6 +232,11 @@ def _fsdp2_asymmetric_worker(
                         mod.set_force_sum_reduction_for_comms(True)
 
         lm_head = attach_fused_lm_head(m_fused)
+        m_ref.layers["0"].attn.register_forward_pre_hook(lambda *_: print(f"[r{rank}] enter L0.attn", flush=True))
+        m_ref.layers["0"].attn.register_forward_hook(lambda *_: print(f"[r{rank}] exit L0.attn", flush=True))
+        m_ref.layers["0"].mlp_query.register_forward_pre_hook(lambda *_: print(f"[r{rank}] enter L0.mlp_query", flush=True))
+        m_ref.layers["0"].mlp_query.register_forward_hook(lambda *_: print(f"[r{rank}] exit L0.mlp_query", flush=True))
+        dist.barrier()
         print(f"[r{rank}] fsdp models ready", flush=True)
 
         # Deliberately ASYMMETRIC tile counts across ranks:
