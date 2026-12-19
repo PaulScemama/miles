@@ -79,6 +79,7 @@ def test_single_gpu_inkling2_fused_lm_head_matches_materialized(tmp_path, loss_t
         loss_type=loss_type,
         log_probs_backend="fused",
         entropy_coef=entropy_coef,
+        observe_training_entropy=False,
         rollout_temperature=1.0,
     )
     args_ref.train_backend = "torchtitan"
@@ -87,6 +88,7 @@ def test_single_gpu_inkling2_fused_lm_head_matches_materialized(tmp_path, loss_t
         log_probs_backend="fused_lm_head",
         log_probs_chunk_size=17,
         entropy_coef=entropy_coef,
+        observe_training_entropy=False,
         rollout_temperature=1.0,
     )
     args_fused.train_backend = "torchtitan"
@@ -144,7 +146,9 @@ def test_single_gpu_inkling2_fused_lm_head_matches_materialized(tmp_path, loss_t
             torch.testing.assert_close(p2.grad.float(), p1.grad.float(), rtol=2e-2, atol=2e-2, msg=f"grad mismatch on {n1}")
 
 
-def _fsdp2_asymmetric_worker(rank: int, world_size: int, port: int, tmp_dir: str, cpu_offload: bool) -> None:
+def _fsdp2_asymmetric_worker(
+    rank: int, world_size: int, port: int, tmp_dir: str, cpu_offload: bool, gather_once: bool
+) -> None:
     os.environ.update(
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
@@ -165,7 +169,9 @@ def _fsdp2_asymmetric_worker(rank: int, world_size: int, port: int, tmp_dir: str
         )
         from miles.backends.training_utils.loss.hub.response_layout import PackedSlices
         from miles.backends.training_utils.parallel import set_parallel_state
+        from miles.utils.distributed_utils import init_gloo_group
 
+        init_gloo_group()
         p_cfg = ParallelismConfig(expert_parallel_degree=world_size)
         p_ctx = parallelism_context_from_config(p_cfg, output_dir=tmp_dir)
         set_parallel_state(create_titan_parallel_state(p_ctx, is_pp_last_stage=True))
@@ -176,6 +182,7 @@ def _fsdp2_asymmetric_worker(rank: int, world_size: int, port: int, tmp_dir: str
             mixed_precision_param="bfloat16",
             mixed_precision_reduce="float32",
             enable_cpu_offload=cpu_offload,
+            fsdp_reshard_after_forward="never" if gather_once else "default",
         )
 
         # Build two identical FSDP2-wrapped Inkling2Models: materialized ref vs fused_lm_head.
@@ -211,6 +218,7 @@ def _fsdp2_asymmetric_worker(rank: int, world_size: int, port: int, tmp_dir: str
             loss_type="policy_loss",
             log_probs_backend="fused",
             entropy_coef=0.01,
+            observe_training_entropy=False,
             rollout_temperature=1.0,
         )
         args_ref.train_backend = "torchtitan"
@@ -219,6 +227,7 @@ def _fsdp2_asymmetric_worker(rank: int, world_size: int, port: int, tmp_dir: str
             log_probs_backend="fused_lm_head",
             log_probs_chunk_size=16,
             entropy_coef=0.01,
+            observe_training_entropy=False,
             rollout_temperature=1.0,
         )
         args_fused.train_backend = "torchtitan"
@@ -242,7 +251,12 @@ def _fsdp2_asymmetric_worker(rank: int, world_size: int, port: int, tmp_dir: str
         # 2-microbatch training forward+backward with asymmetric tile counts + 0-row rank.
         m_ref.zero_grad(set_to_none=True)
         m_fused.zero_grad(set_to_none=True)
-        for tok, rlen in mb_specs:
+        for mb_idx, (tok, rlen) in enumerate(mb_specs):
+            is_last = mb_idx == len(mb_specs) - 1
+            if gather_once:
+                for root in (m_ref, m_fused):
+                    root.set_reshard_after_backward(is_last)
+                    root.set_requires_gradient_sync(is_last)
             pos = torch.arange(tok.numel(), device=device)
             b_ref = _make_packed_batch(tok, rlen, include_ppo=True)
             b_fused = {**_make_packed_batch(tok, rlen, include_ppo=True), "lm_head": lm_head}
@@ -276,13 +290,17 @@ def _fsdp2_asymmetric_worker(rank: int, world_size: int, port: int, tmp_dir: str
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("cpu_offload", [False, True], ids=["gpu_state", "cpu_offload"])
-def test_two_gpu_fsdp2_asymmetric_tiles_and_empty_rank(cpu_offload):
+@pytest.mark.parametrize(
+    ("cpu_offload", "gather_once"),
+    [(False, False), (True, False), (False, True)],
+    ids=["gpu_state", "cpu_offload", "gather_once"],
+)
+def test_two_gpu_fsdp2_asymmetric_tiles_and_empty_rank(cpu_offload, gather_once):
     if torch.cuda.device_count() < 2:
         pytest.skip("requires >= 2 GPUs")
     port = find_free_port()
     with tempfile.TemporaryDirectory() as tmp_dir:
-        mp.spawn(_fsdp2_asymmetric_worker, args=(2, port, tmp_dir, cpu_offload), nprocs=2, join=True)
+        mp.spawn(_fsdp2_asymmetric_worker, args=(2, port, tmp_dir, cpu_offload, gather_once), nprocs=2, join=True)
 
 
 def test_real_inkling2_dims_49k_peak_memory_stays_under_12gb():
