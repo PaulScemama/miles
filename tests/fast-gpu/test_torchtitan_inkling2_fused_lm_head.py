@@ -151,13 +151,15 @@ def test_single_gpu_inkling2_fused_lm_head_matches_materialized(tmp_path, loss_t
 def _fsdp2_asymmetric_worker(
     rank: int, world_size: int, port: int, tmp_dir: str, cpu_offload: bool, gather_once: bool
 ) -> None:
-    faulthandler.dump_traceback_later(60, exit=True)
+    faulthandler.dump_traceback_later(35 if rank == 1 else 60, exit=True)
     os.environ.update(
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
         RANK=str(rank),
         LOCAL_RANK=str(rank),
         WORLD_SIZE=str(world_size),
+        TORCHINDUCTOR_CACHE_DIR=os.path.join(tmp_dir, f"inductor_r{rank}"),
+        TRITON_CACHE_DIR=os.path.join(tmp_dir, f"triton_r{rank}"),
     )
     torch.cuda.set_device(rank)
     device = torch.device(f"cuda:{rank}")
