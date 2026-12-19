@@ -223,6 +223,7 @@ def _fsdp2_asymmetric_worker(
                 parallelism=p_cfg,
                 activation_remat=None,
                 dump_folder=tmp_dir,
+                local_compile_regions=cfg.local_compile_regions,
             )
             m_fused = m_fused.parallelize(
                 parallelism_context=p_ctx,
@@ -230,6 +231,7 @@ def _fsdp2_asymmetric_worker(
                 parallelism=p_cfg,
                 activation_remat=None,
                 dump_folder=tmp_dir,
+                local_compile_regions=cfg.local_compile_regions,
             )
             for m in (m_ref, m_fused):
                 m.to_empty(device=init_device)
