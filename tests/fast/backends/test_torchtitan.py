@@ -1161,10 +1161,11 @@ def test_gather_once_reduces_gradients_on_the_last_microbatch_only(monkeypatch, 
     trainer = SimpleNamespace(
         model_parts=[Root()],
         config=SimpleNamespace(
+            fused_lm_head=False,
             parallelism=SimpleNamespace(
                 fsdp_defer_gradient_reduction=gather_once,
                 fsdp_reshard_after_forward="never" if gather_once else "default",
-            )
+            ),
         ),
     )
     for is_last in (False, False, True):
