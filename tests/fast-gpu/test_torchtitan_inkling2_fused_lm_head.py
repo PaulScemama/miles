@@ -204,31 +204,49 @@ def _fsdp2_asymmetric_worker(
             enable_cpu_offload=cpu_offload,
         )
 
-        # Build two identical FSDP2-wrapped Inkling2Models: materialized ref vs fused_lm_head.
-        torch.manual_seed(99)
+        # Build two identical FSDP2-wrapped Inkling2Models via TorchTitan's exact meta -> parallelize -> to_empty path.
         ckpt_dir = write_checkpoint_config(Path(tmp_dir) / f"r{rank}")
         cfg = build_model_config(
             Namespace(backend=Namespace(titan_model_name="inkling2", titan_model_flavor="tiny", seq_length=256)),
             parallelism=p_cfg,
             hf_assets_path=ckpt_dir,
         )
-        m_ref = cfg.build()
-        m_fused = cfg.build()
-        with torch.no_grad():
-            for p in m_ref.parameters():
-                p.normal_(std=0.05)
-        m_fused.load_state_dict(m_ref.state_dict(), strict=True)
-        if not cpu_offload:
-            m_ref.to(device)
-            m_fused.to(device)
-
+        init_device = "cpu" if cpu_offload else device
+        buffer_device = device if cpu_offload else None
+        with p_ctx.activate_spmd(), torch.device("meta"):
+            m_ref = cfg.build()
+            m_fused = cfg.build()
         with p_ctx.activate_spmd():
+            m_ref = m_ref.parallelize(
+                parallelism_context=p_ctx,
+                training=t_cfg,
+                parallelism=p_cfg,
+                activation_remat=None,
+                dump_folder=tmp_dir,
+            )
+            m_fused = m_fused.parallelize(
+                parallelism_context=p_ctx,
+                training=t_cfg,
+                parallelism=p_cfg,
+                activation_remat=None,
+                dump_folder=tmp_dir,
+            )
             for m in (m_ref, m_fused):
-                m._parallelize(p_ctx)
-                m._apply_fsdp(parallelism_context=p_ctx, training=t_cfg, parallelism=p_cfg)
+                m.to_empty(device=init_device)
+                with torch.no_grad():
+                    m.init_weights(buffer_device=buffer_device)
+                m.train()
                 for mod in m.modules():
                     if isinstance(mod, FSDPModule):
                         mod.set_force_sum_reduction_for_comms(True)
+
+        torch.manual_seed(99 + rank)
+        with torch.no_grad():
+            for (_, p1), (_, p2) in zip(m_ref.named_parameters(), m_fused.named_parameters(), strict=True):
+                l1 = p1.to_local() if isinstance(p1, DTensor) else p1
+                l2 = p2.to_local() if isinstance(p2, DTensor) else p2
+                l1.normal_(std=0.05)
+                l2.copy_(l1)
 
         lm_head = attach_fused_lm_head(m_fused)
 
