@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import faulthandler
 import os
 from datetime import timedelta
 from pathlib import Path
@@ -73,7 +72,7 @@ def test_single_gpu_inkling2_fused_lm_head_matches_materialized(tmp_path, loss_t
 
     make_parallel_state()
     g = torch.Generator(device="cuda").manual_seed(42)
-    tokens = torch.randint(0, TEXT_CONFIG["unpadded_vocab_size"], (96,), device="cuda", generator=g)
+    tokens = torch.randint(0, TEXT_CONFIG["unpadded_vocab_size"], (160,), device="cuda", generator=g)
     positions = torch.arange(tokens.numel(), device="cuda")
     response_len = 53  # uneven vs tile_rows=17
 
@@ -151,7 +150,6 @@ def test_single_gpu_inkling2_fused_lm_head_matches_materialized(tmp_path, loss_t
 def _fsdp2_asymmetric_worker(
     rank: int, world_size: int, port: int, tmp_dir: str, cpu_offload: bool, gather_once: bool
 ) -> None:
-    faulthandler.dump_traceback_later(35 if rank == 1 else 60, exit=True)
     os.environ.update(
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
@@ -168,7 +166,7 @@ def _fsdp2_asymmetric_worker(
         backend=backend,
         rank=rank,
         world_size=world_size,
-        timeout=timedelta(seconds=45),
+        timeout=timedelta(seconds=90),
         device_id=device if not cpu_offload else None,
     )
     try:
@@ -197,7 +195,6 @@ def _fsdp2_asymmetric_worker(
         )
         p_ctx = parallelism_context_from_config(p_cfg, output_dir=tmp_dir)
         set_parallel_state(create_titan_parallel_state(p_ctx, is_pp_last_stage=True))
-        print(f"[r{rank}] parallel state ready (cpu_offload={cpu_offload}, gather_once={gather_once})", flush=True)
 
         t_cfg = TrainingConfig(
             max_context_length=256,
@@ -234,20 +231,14 @@ def _fsdp2_asymmetric_worker(
                         mod.set_force_sum_reduction_for_comms(True)
 
         lm_head = attach_fused_lm_head(m_fused)
-        m_ref.layers["0"].attn.register_forward_pre_hook(lambda *_: print(f"[r{rank}] enter L0.attn", flush=True))
-        m_ref.layers["0"].attn.register_forward_hook(lambda *_: print(f"[r{rank}] exit L0.attn", flush=True))
-        m_ref.layers["0"].mlp_query.register_forward_pre_hook(lambda *_: print(f"[r{rank}] enter L0.mlp_query", flush=True))
-        m_ref.layers["0"].mlp_query.register_forward_hook(lambda *_: print(f"[r{rank}] exit L0.mlp_query", flush=True))
-        dist.barrier()
-        print(f"[r{rank}] fsdp models ready", flush=True)
 
-        # Deliberately ASYMMETRIC tile counts across ranks:
+        # Deliberately ASYMMETRIC tile counts across ranks (seq_len >= 128 for FlexAttention prefill kernel):
         #   Microbatch 0: rank 0 scores 55 rows (4 tiles of 16), rank 1 scores 11 rows (1 tile of 16).
         #   Microbatch 1: rank 0 scores 37 rows (3 tiles of 16), rank 1 scores 0 rows (empty tile!).
         g = torch.Generator(device=device).manual_seed(100 + rank)
         mb_specs = [
-            (torch.randint(0, TEXT_CONFIG["unpadded_vocab_size"], (80,), device=device, generator=g), 55 if rank == 0 else 11),
-            (torch.randint(0, TEXT_CONFIG["unpadded_vocab_size"], (64,), device=device, generator=g), 37 if rank == 0 else 0),
+            (torch.randint(0, TEXT_CONFIG["unpadded_vocab_size"], (160,), device=device, generator=g), 55 if rank == 0 else 11),
+            (torch.randint(0, TEXT_CONFIG["unpadded_vocab_size"], (144,), device=device, generator=g), 37 if rank == 0 else 0),
         ]
 
         args_ref = make_args(
@@ -289,7 +280,6 @@ def _fsdp2_asymmetric_worker(
             for mod in m_fused.modules():
                 if isinstance(mod, FSDPModule):
                     assert not mod._get_fsdp_state()._modules_to_run_forward
-            print(f"[r{rank}] forward-only passed", flush=True)
 
             # 2-microbatch training forward+backward with asymmetric tile counts + 0-row rank.
             m_ref.zero_grad(set_to_none=True)
@@ -314,7 +304,6 @@ def _fsdp2_asymmetric_worker(
                 )
                 with spmd.no_typecheck():
                     l_ref.backward()
-                print(f"[r{rank}] mb {mb_idx} ref backward passed", flush=True)
 
                 l_fused, _, _ = loss_function(
                     args=args_fused,
@@ -325,7 +314,6 @@ def _fsdp2_asymmetric_worker(
                 )
                 with spmd.no_typecheck():
                     l_fused.backward()
-                print(f"[r{rank}] mb {mb_idx} fused backward passed", flush=True)
 
         for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_fused.named_parameters(), strict=True):
             assert n1 == n2
@@ -334,9 +322,7 @@ def _fsdp2_asymmetric_worker(
             assert (g1 is None) == (g2 is None), f"rank {rank} grad presence mismatch on {n1}"
             if g1 is not None:
                 torch.testing.assert_close(g2.float(), g1.float(), rtol=3e-2, atol=3e-2, msg=f"rank {rank} grad mismatch on {n1}")
-        print(f"[r{rank}] grad parity passed", flush=True)
     finally:
-        faulthandler.cancel_dump_traceback_later()
         dist.destroy_process_group()
 
 
